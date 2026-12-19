@@ -1,0 +1,26 @@
+# A system description with one mistake per entry, to test the errors rapide reports.
+version: 0
+
+sut:
+  command: [go, run, .]
+  ready:
+    path: health
+
+stepz: []
+
+steps:
+  - when: 'I place {int} orders'
+    do:
+      - http.request: { method: POST, path: /orders }
+
+  - when: 'I fetch the order'
+    do:
+      - http.get: { path: /orders/1 }
+
+  - when: 'I fetch it again'
+    do:
+      - http.request: { path: /orders/1, stauts: 200 }
+
+  - then: 'it is confirmed eventually'
+    do:
+      - http.request: { path: /orders/1, within: 2s }

@@ -1,0 +1,16 @@
+UNDEFINED  <repo>/e2e/testdata/features/undefined.feature:5  When "Ada" pays for order "ord-1" with 2 coupons
+  define   add under steps: in your system description
+             - step: '{string} pays for order {string} with {int} coupons'
+               params: [string, string2, int]
+               do: []
+
+UNDEFINED  <repo>/e2e/testdata/features/undefined.feature:13  Then the order of "Ada" is confirmed
+  closest  .rapide/rapide.yaml:50  the order of {string} is eventually confirmed
+           .rapide/rapide.yaml:42  the order of {string} is pending with a total of {int}
+           .rapide/rapide.yaml:68  cancelling the order of {string} again is refused with {string}
+  define   add under steps: in your system description
+             - step: 'the order of {string} is confirmed'
+               params: [string]
+               do: []
+
+2 steps without a single definition: nothing ran
