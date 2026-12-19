@@ -1,0 +1,7 @@
+rapide <version> · .rapide/rapide.yaml · 9 scenarios · seed 1
+SUT FAILED  the SUT exited with code 1 before it was ready
+  command   go run .  (in .)
+  sut log   fakesut: starting
+            fakesut: crashing on purpose (bug switch: crash)
+            exit status 1
+  log       <out>/<run>/sut.log

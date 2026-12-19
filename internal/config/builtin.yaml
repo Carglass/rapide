@@ -1,0 +1,38 @@
+# Generic steps every project gets. A project's own steps take precedence when
+# both match a sentence. They use the same actions a project can use.
+steps:
+  - given: 'the request header {string} is {string}'
+    params: [name, value]
+    do:
+      - set: { "request_headers[name]": "{{ value }}" }
+
+  - when: 'I send a {word} request to {string}'
+    params: [method, path]
+    do:
+      - http.request:
+          method: "{{ method }}"
+          path: "{{ path }}"
+          headers: "{{ request_headers }}"
+
+  - when: 'I send a {word} request to {string} with:'
+    params: [method, path]
+    do:
+      - http.request:
+          method: "{{ method }}"
+          path: "{{ path }}"
+          headers: "{{ request_headers }}"
+          json: "{{ docstring }}"
+
+  - then: 'the response status is {int}'
+    params: [status]
+    do:
+      - expect.response: { status: "{{ status }}" }
+
+  - then: 'the response body matches:'
+    do:
+      - expect.response: { body: "{{ docstring }}" }
+
+  - then: 'the response header {string} is {string}'
+    params: [name, value]
+    do:
+      - expect.response: { headers: "{{ {name: value} }}" }

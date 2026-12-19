@@ -1,0 +1,28 @@
+rapide <version> · .rapide/rapide.yaml · 9 scenarios · seed 1
+sut       go run . → http://127.0.0.1:<port> ready in <time>
+
+PASS  Access › Orders need a signed-in customer (<time>)
+PASS  Built-in steps › The health endpoint answers (<time>)
+PASS  Built-in steps › Matchers check the shape of a response (<time>)
+PASS  Orders › A new order is pending with its total (<time>)
+FAIL  Orders › An order is confirmed shortly after it is placed (<time>)
+PASS  Orders › A cancelled order cannot be cancelled again (<time>)
+PASS  Orders › Orders are listed per customer (<time>)
+PASS  Orders › Invalid orders are rejected (example on line 32) (<time>)
+PASS  Orders › Invalid orders are rejected (example on line 33) (<time>)
+
+FAIL  Orders › An order is confirmed shortly after it is placed
+  scenario  .rapide/features/orders.feature:10
+  step      Then the order of "Ada" is eventually confirmed  (.rapide/features/orders.feature:12)
+  defined   .rapide/rapide.yaml:50  the order of {string} is eventually confirmed
+  action    http.request  (.rapide/rapide.yaml:53)
+  assertion response did not match, still after 3s (<n> attempts)
+            $.body.status: expected "confirmed", got "pending"
+  request   GET http://127.0.0.1:<port>/orders/ord-3
+  response  200 in <time>  {"id":"ord-3","customer":"Ada-1rmf5siu","sku":"pen","qty":1,"total":150,"status":"pending"}
+  sut log   (no output while this scenario ran)
+  timeline  <out>/<run>/scenarios/05-orders-an-order-is-confirmed-shortly-after-it-is-placed/timeline.jsonl
+
+8 passed, 1 failed (9 scenarios) in <time>
+report    <out>/<run>/report.json
+rerun     rapide run --seed 1 .rapide/features/orders.feature:10

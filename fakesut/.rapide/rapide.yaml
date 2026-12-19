@@ -1,0 +1,101 @@
+# System description of fakesut, the service rapide verifies itself against.
+version: 0
+
+sut:
+  command: [go, run, .]
+  env:
+    PORT: "{{ sut.port }}"
+    FAKESUT_TOKEN: "{{ vars.token }}"
+  ready:
+    path: /health
+    timeout: 120s   # the first `go run` compiles fakesut
+
+vars:
+  token: secret
+
+steps:
+  - given: I am signed in
+    do:
+      - set: { token: "{{ vars.token }}" }
+
+  - when: '{string} orders {int} {string}'
+    params: [customer, qty, sku]
+    do:
+      - http.request:
+          method: POST
+          path: /orders
+          bearer: "{{ token }}"
+          json: { customer: "{{ customer + '-' + uid }}", sku: "{{ sku }}", qty: "{{ qty }}" }
+          save: { "orders[customer]": "{{ response.body }}" }
+
+  - given: '{string} has ordered {int} {string}'
+    params: [customer, qty, sku]
+    do:
+      - http.request:
+          method: POST
+          path: /orders
+          bearer: "{{ token }}"
+          json: { customer: "{{ customer + '-' + uid }}", sku: "{{ sku }}", qty: "{{ qty }}" }
+          expect: { status: 201 }
+          save: { "orders[customer]": "{{ response.body }}" }
+
+  - then: 'the order of {string} is pending with a total of {int}'
+    params: [customer, total]
+    do:
+      - expect.response: { status: 201 }
+      - expect.value:
+          value: "{{ orders[customer] }}"
+          matches: { status: pending, total: "{{ total }}", id: "{{ regex('^ord-[0-9]+$') }}" }
+
+  - then: 'the order of {string} is eventually confirmed'
+    params: [customer]
+    do:
+      - http.request:
+          path: "/orders/{{ orders[customer].id }}"
+          bearer: "{{ token }}"
+          expect: { status: 200, body: { status: confirmed } }
+          within: 3s
+
+  - when: '{string} cancels the order'
+    params: [customer]
+    do:
+      - http.request:
+          method: POST
+          path: "/orders/{{ orders[customer].id }}/cancel"
+          bearer: "{{ token }}"
+          expect: { status: 200, body: { status: cancelled } }
+
+  - then: 'cancelling the order of {string} again is refused with {string}'
+    params: [customer, error]
+    do:
+      - http.request:
+          method: POST
+          path: "/orders/{{ orders[customer].id }}/cancel"
+          bearer: "{{ token }}"
+          expect: { status: 409, body: { error: "{{ error }}" } }
+
+  - then: '{string} has {int} order(s)'
+    params: [customer, count]
+    do:
+      - http.request:
+          path: /orders
+          query: { customer: "{{ customer + '-' + uid }}" }
+          bearer: "{{ token }}"
+          expect: { status: 200, body: { orders: "{{ len(count) }}" } }
+
+  - when: 'an anonymous visitor tries to order {int} {string}'
+    params: [qty, sku]
+    do:
+      - http.request:
+          method: POST
+          path: /orders
+          json: { customer: "anonymous-{{ uid }}", sku: "{{ sku }}", qty: "{{ qty }}" }
+
+  - then: 'the request is refused as unauthorized'
+    do:
+      - expect.response: { status: 401 }
+
+  - then: 'the order is rejected with {string}'
+    params: [error]
+    do:
+      - expect.response: { status: 422, body: { error: "{{ error }}" } }
