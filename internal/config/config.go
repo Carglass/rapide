@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -38,9 +39,12 @@ type SUT struct {
 	Command []string
 	Workdir string // "" (project root), "fresh" (an empty temp dir), or a path
 	Env     map[string]string
-	Port    int // fixed port; 0 picks a free one
-	Ready   Ready
-	Source  string
+	// InheritEnv lists the variables of rapide's environment the SUT starts
+	// with, as names or path.Match patterns such as LC_*. Nil passes them all.
+	InheritEnv []string
+	Port       int // fixed port; 0 picks a free one
+	Ready      Ready
+	Source     string
 }
 
 // Ready says when the SUT is ready to be driven.
@@ -273,7 +277,7 @@ func (l *loader) mapping(n *yaml.Node, allowed []string) map[string]*yaml.Node {
 }
 
 func (l *loader) sut(n *yaml.Node) {
-	f := l.mapping(n, []string{"command", "workdir", "env", "port", "ready"})
+	f := l.mapping(n, []string{"command", "workdir", "env", "inherit_env", "port", "ready"})
 	if f == nil {
 		return
 	}
@@ -301,6 +305,19 @@ func (l *loader) sut(n *yaml.Node) {
 		}
 		for k, v := range env {
 			s.Env[k] = fmt.Sprint(v)
+		}
+	}
+	if ie, ok := f["inherit_env"]; ok {
+		s.InheritEnv = []string{}
+		if ie.Kind != yaml.SequenceNode {
+			l.fail(ie, "sut.inherit_env must be a list of variable names, e.g. [PATH, HOME]")
+		}
+		for _, item := range ie.Content {
+			if _, err := path.Match(item.Value, ""); item.Kind != yaml.ScalarNode || item.Value == "" || err != nil {
+				l.fail(item, "sut.inherit_env: %q is not a variable name or pattern (use names, and * or ? as wildcards)", item.Value)
+				continue
+			}
+			s.InheritEnv = append(s.InheritEnv, item.Value)
 		}
 	}
 	if p, ok := f["port"]; ok {

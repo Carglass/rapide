@@ -14,8 +14,8 @@ PASS  Orders › Invalid orders are rejected (example on line 33) (<time>)
 FAIL  Orders › A cancelled order cannot be cancelled again
   scenario  .rapide/features/orders.feature:14
   step      Then cancelling the order of "Ada" again is refused with "order already cancelled"  (.rapide/features/orders.feature:17)
-  defined   .rapide/rapide.yaml:68  cancelling the order of {string} again is refused with {string}
-  action    http.request  (.rapide/rapide.yaml:71)
+  defined   .rapide/rapide.yaml:71  cancelling the order of {string} again is refused with {string}
+  action    http.request  (.rapide/rapide.yaml:74)
   assertion response did not match
             $.status: expected 409, got 200
             $.body.error: expected "order already cancelled", got nothing (key is missing)

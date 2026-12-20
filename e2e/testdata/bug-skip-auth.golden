@@ -14,8 +14,8 @@ PASS  Orders › Invalid orders are rejected (example on line 33) (<time>)
 FAIL  Access › Orders need a signed-in customer
   scenario  .rapide/features/access.feature:3
   step      Then the request is refused as unauthorized  (.rapide/features/access.feature:5)
-  defined   .rapide/rapide.yaml:94  the request is refused as unauthorized
-  action    expect.response  (.rapide/rapide.yaml:96)
+  defined   .rapide/rapide.yaml:97  the request is refused as unauthorized
+  action    expect.response  (.rapide/rapide.yaml:99)
   assertion response did not match
             $.status: expected 401, got 201
   request   POST http://127.0.0.1:<port>/orders  {"customer":"anonymous-es1fgy62","qty":1,"sku":"pen"}

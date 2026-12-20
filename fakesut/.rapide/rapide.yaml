@@ -3,6 +3,9 @@ version: 0
 
 sut:
   command: [go, run, .]
+  # Only these variables come from the caller, so a FAKESUT_* setting left in a
+  # shell cannot change a run. FAKESUT_BUGS stays open for the bug switches.
+  inherit_env: [PATH, HOME, TMPDIR, "GO*", FAKESUT_BUGS]
   env:
     PORT: "{{ sut.port }}"
     FAKESUT_TOKEN: "{{ vars.token }}"

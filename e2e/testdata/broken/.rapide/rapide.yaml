@@ -3,6 +3,7 @@ version: 0
 
 sut:
   command: [go, run, .]
+  inherit_env: [PATH, "[A-Z"]
   ready:
     path: health
 

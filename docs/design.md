@@ -59,7 +59,7 @@ Its main users are AI agents that need to verify their own changes. Humans come 
 
 1. **Load.** Parse `rapide.yaml` and the feature files. Compile the step patterns. Fail fast on any step with no definition, or with more than one, and print the closest matches.
 2. **Boot the world.** Start the infrastructure containers in parallel and the mock servers in-process. Wait until each is ready.
-3. **Start the SUT.** Use a fresh working directory, inject env (ports, URLs, connection strings), capture stdout and stderr, then wait for the readiness probe.
+3. **Start the SUT.** Use a fresh working directory, inject env (ports, URLs, connection strings), capture stdout and stderr, then wait for the readiness probe. The SUT inherits rapide's environment unless `inherit_env` lists the variables it may take (`[PATH, HOME, "LC_*"]`). A service that reads its configuration from the environment should list them, so a `DATABASE_URL` or TLS setting left in a shell never reaches the run. Templates can still pass any other variable explicitly with `{{ env.NAME }}`.
 4. **Run scenarios.** Before each one, reset the mocks and allocate scenario variables such as `uid`. Steps run in order and each one records a timeline entry. Unmatched outbound calls fail the scenario.
 5. **Run `@serial` scenarios** one at a time, with full-table diffs.
 6. **Write the report** (`report.json`, `junit.xml`, `summary.md`, timelines, SUT log), then tear everything down, including after a crash or Ctrl-C.
@@ -86,6 +86,7 @@ version: 0
 sut:
   command: [node_modules/.bin/tsx, "{{ project.root }}/services/core/src/main.ts"]
   workdir: fresh                        # empty temp cwd: glanis writes .data/dev-org-keys there
+  inherit_env: [PATH, HOME]             # nothing else from the caller's shell reaches the SUT
   env:
     GLANIS_DEV: "1"
     PORT: "{{ sut.port }}"

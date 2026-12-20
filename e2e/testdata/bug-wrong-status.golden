@@ -26,8 +26,8 @@ FAIL  Built-in steps › Matchers check the shape of a response
 FAIL  Orders › A new order is pending with its total
   scenario  .rapide/features/orders.feature:6
   step      Then the order of "Ada" is pending with a total of 3600  (.rapide/features/orders.feature:8)
-  defined   .rapide/rapide.yaml:42  the order of {string} is pending with a total of {int}
-  action    expect.response  (.rapide/rapide.yaml:45)
+  defined   .rapide/rapide.yaml:45  the order of {string} is pending with a total of {int}
+  action    expect.response  (.rapide/rapide.yaml:48)
   assertion response did not match
             $.status: expected 201, got 200
   request   POST http://127.0.0.1:<port>/orders  {"customer":"Ada-3bac0hhy","qty":3,"sku":"book"}
@@ -38,8 +38,8 @@ FAIL  Orders › A new order is pending with its total
 FAIL  Orders › A cancelled order cannot be cancelled again
   scenario  .rapide/features/orders.feature:14
   step      Given "Ada" has ordered 1 "pen"  (.rapide/features/orders.feature:15)
-  defined   .rapide/rapide.yaml:31  {string} has ordered {int} {string}
-  action    http.request  (.rapide/rapide.yaml:34)
+  defined   .rapide/rapide.yaml:34  {string} has ordered {int} {string}
+  action    http.request  (.rapide/rapide.yaml:37)
   assertion response did not match
             $.status: expected 201, got 200
   request   POST http://127.0.0.1:<port>/orders  {"customer":"Ada-1rmf7cn9","qty":1,"sku":"pen"}
@@ -50,8 +50,8 @@ FAIL  Orders › A cancelled order cannot be cancelled again
 FAIL  Orders › Orders are listed per customer
   scenario  .rapide/features/orders.feature:19
   step      Given "Ada" has ordered 1 "pen"  (.rapide/features/orders.feature:20)
-  defined   .rapide/rapide.yaml:31  {string} has ordered {int} {string}
-  action    http.request  (.rapide/rapide.yaml:34)
+  defined   .rapide/rapide.yaml:34  {string} has ordered {int} {string}
+  action    http.request  (.rapide/rapide.yaml:37)
   assertion response did not match
             $.status: expected 201, got 200
   request   POST http://127.0.0.1:<port>/orders  {"customer":"Ada-1rmf2a8v","qty":1,"sku":"pen"}

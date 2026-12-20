@@ -388,7 +388,12 @@ func (r *run) startSUT(ctx context.Context) error {
 	}
 
 	r.rep.SUT = &report.SUT{Command: command, Dir: dir, URL: r.sutURL, Log: "sut.log"}
-	proc, err := sut.Start(sut.Spec{Command: command, Dir: dir, Env: env, LogPath: filepath.Join(r.runDir, "sut.log")})
+	proc, err := sut.Start(sut.Spec{
+		Command: command,
+		Dir:     dir,
+		Env:     sut.Environ(os.Environ(), s.InheritEnv, env),
+		LogPath: filepath.Join(r.runDir, "sut.log"),
+	})
 	if err != nil {
 		return fmt.Errorf("could not start %s: %w", strings.Join(command, " "), err)
 	}
