@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,7 @@ import (
 type Spec struct {
 	Command []string
 	Dir     string
-	Env     []string // added to rapide's own environment
+	Env     []string // the whole environment of the process, see Environ
 	LogPath string
 }
 
@@ -50,6 +51,37 @@ func FreePort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
+// Environ returns the environment a SUT starts with: the entries of environ
+// whose names match one of the inherit patterns (all of them when inherit is
+// nil), then the set entries, which replace inherited ones of the same name.
+func Environ(environ, inherit, set []string) []string {
+	setNames := map[string]bool{}
+	for _, kv := range set {
+		name, _, _ := strings.Cut(kv, "=")
+		setNames[name] = true
+	}
+	out := []string{}
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if !setNames[name] && inherited(name, inherit) {
+			out = append(out, kv)
+		}
+	}
+	return append(out, set...)
+}
+
+func inherited(name string, patterns []string) bool {
+	if patterns == nil {
+		return true
+	}
+	for _, p := range patterns {
+		if ok, _ := path.Match(p, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // Start launches the process in its own process group.
 func Start(spec Spec) (*Process, error) {
 	if len(spec.Command) == 0 {
@@ -66,7 +98,10 @@ func Start(spec Spec) (*Process, error) {
 	}
 	cmd := exec.Command(spec.Command[0], spec.Command[1:]...)
 	cmd.Dir = spec.Dir
-	cmd.Env = append(os.Environ(), spec.Env...)
+	cmd.Env = spec.Env
+	if cmd.Env == nil {
+		cmd.Env = []string{} // nil would pass rapide's whole environment
+	}
 	cmd.Stdin = nil
 	cmd.Stdout = w
 	cmd.Stderr = w

@@ -1,7 +1,8 @@
 CONFIG ERROR
   <repo>/e2e/testdata/broken/.rapide/rapide.yaml:5: sut.ready.path must start with /
-  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:9: unknown key "stepz" (expected one of: version, sut, vars, types, steps)
-  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:12: pattern "I place {int} orders" has 1 placeholder(s) but params names 0; name them in order, e.g. params: [arg1]
-  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:18: unknown action "http.get" (available: expect.response, expect.value, http.request, set)
-  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:22: http.request: unknown parameter "stauts" (expected one of: method, path, url, query, headers, bearer, json, body, timeout, expect, within, save)
-  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:26: http.request: within repeats the request until expect passes, so it needs expect
+  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:6: sut.inherit_env: "[A-Z" is not a variable name or pattern (use names, and * or ? as wildcards)
+  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:10: unknown key "stepz" (expected one of: version, sut, vars, types, steps)
+  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:13: pattern "I place {int} orders" has 1 placeholder(s) but params names 0; name them in order, e.g. params: [arg1]
+  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:19: unknown action "http.get" (available: expect.response, expect.value, http.request, set)
+  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:23: http.request: unknown parameter "stauts" (expected one of: method, path, url, query, headers, bearer, json, body, timeout, expect, within, save)
+  <repo>/e2e/testdata/broken/.rapide/rapide.yaml:27: http.request: within repeats the request until expect passes, so it needs expect

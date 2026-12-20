@@ -93,7 +93,7 @@ Exit codes: `0` passed, `1` a scenario failed, `2` configuration error or undefi
 
 ## Writing a system description
 
-- **`sut`**: how to start the service. `command` runs from the project root, or from an empty temporary folder with `workdir: fresh`. `env` is added to rapide's environment. rapide waits until `ready.path` answers `ready.status` (default 200) within `ready.timeout` (default 30s).
+- **`sut`**: how to start the service. `command` runs from the project root, or from an empty temporary folder with `workdir: fresh`. `env` is added to rapide's environment. `inherit_env` (for example `[PATH, HOME, "LC_*"]`) limits what the service inherits from that environment, so leftover settings in a shell cannot change a run. rapide waits until `ready.path` answers `ready.status` (default 200) within `ready.timeout` (default 30s).
 - **`vars`**: values every expression can read as `vars`.
 - **`types`**: custom parameter types for the sentences, as regular expressions, e.g. `role: nurse|physician`.
 - **`steps`**: each has a pattern under `given`, `when`, `then` or `step` (matching ignores the keyword, as in Cucumber), `params` naming its placeholders in order, and the actions to run under `do`. Steps can also live in `.rapide/steps/*.yaml`.

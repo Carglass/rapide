@@ -5,9 +5,9 @@ UNDEFINED  <repo>/e2e/testdata/features/undefined.feature:5  When "Ada" pays for
                do: []
 
 UNDEFINED  <repo>/e2e/testdata/features/undefined.feature:13  Then the order of "Ada" is confirmed
-  closest  .rapide/rapide.yaml:50  the order of {string} is eventually confirmed
-           .rapide/rapide.yaml:42  the order of {string} is pending with a total of {int}
-           .rapide/rapide.yaml:68  cancelling the order of {string} again is refused with {string}
+  closest  .rapide/rapide.yaml:53  the order of {string} is eventually confirmed
+           .rapide/rapide.yaml:45  the order of {string} is pending with a total of {int}
+           .rapide/rapide.yaml:71  cancelling the order of {string} again is refused with {string}
   define   add under steps: in your system description
              - step: 'the order of {string} is confirmed'
                params: [string]

@@ -14,8 +14,8 @@ PASS  Orders › Invalid orders are rejected (example on line 33) (<time>)
 FAIL  Orders › An order is confirmed shortly after it is placed
   scenario  .rapide/features/orders.feature:10
   step      Then the order of "Ada" is eventually confirmed  (.rapide/features/orders.feature:12)
-  defined   .rapide/rapide.yaml:50  the order of {string} is eventually confirmed
-  action    http.request  (.rapide/rapide.yaml:53)
+  defined   .rapide/rapide.yaml:53  the order of {string} is eventually confirmed
+  action    http.request  (.rapide/rapide.yaml:56)
   assertion response did not match, still after 3s (<n> attempts)
             $.body.status: expected "confirmed", got "pending"
   request   GET http://127.0.0.1:<port>/orders/ord-3

@@ -222,6 +222,17 @@ func TestBugsAreCaught(t *testing.T) {
 	}
 }
 
+// fakesut's description lists the variables it inherits, so a setting in the
+// caller's environment that would fail a scenario does not reach it.
+func TestCallerEnvironmentStaysOut(t *testing.T) {
+	t.Parallel()
+	r := rapide(t, []string{"FAKESUT_CONFIRM=1h"}, "run")
+	if r.code != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", r.code, r.stdout)
+	}
+	golden(t, "pass", r)
+}
+
 func TestSUTThatCrashesStopsTheRun(t *testing.T) {
 	t.Parallel()
 	r := rapide(t, []string{"FAKESUT_BUGS=crash"}, "run")
