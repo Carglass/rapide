@@ -1,6 +1,6 @@
 # AGENTS.md
 
-rapide is a malleable black-box verifier in Go: Gherkin scenarios, a YAML system description, project-local stdio capabilities, and uniform evidence of each run. Its main users are AI agents verifying their own work, so its kernel is self-legible (`rapide schema`, `rapide actions`), hard-line on verdicts, and precise about what failed and where. [docs/design.md](docs/design.md) holds the architecture and design decisions.
+rapide is a malleable black-box verifier in Go: Gherkin scenarios, a YAML system description, project-local stdio capabilities, and uniform evidence of each run. It has two goals: let an agent **verify a change** by running and driving the system in a coding session, and **guard against regressions** with committed scenarios, in a session or in CI. Its main users are AI agents, so its kernel is self-legible (`rapide schema`, `rapide actions`), hard-line on verdicts, and precise about what failed and where. [docs/design.md](docs/design.md) holds the architecture and design decisions.
 
 ## Verify
 
@@ -19,6 +19,7 @@ Fix the cause. The checks are the rules of this repository, and [.golangci.yml](
 
 ## Judgment
 
+- **Know which goal you serve.** Verifying a change and guarding against regressions share the kernel but need different things. Name the goal in the issue or pull request, and do not make one pay for the other. See [Two goals, one kernel](docs/design.md#two-goals-one-kernel).
 - **The world is clay; the judge is stone.** Capabilities act and observe, never return verdicts. First-party bundled capabilities use exactly the same observation contract as project capabilities.
 - **Every kernel behaviour is proven against fakesut.** Give it a scenario and a bug switch, or an e2e test, that makes it fail, with a golden of the failure. A check that cannot fail proves nothing.
 - **Use formats agents already know.** Gherkin, Cucumber Expressions, CEL, YAML, JSON-RPC 2.0, JUnit. Keep `rapide schema` and `rapide actions` accurate and self-contained.

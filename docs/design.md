@@ -4,7 +4,7 @@ Status: **Milestone 2.5 (malleable core)** is built and verified against `fakesu
 
 ## Vision: Malleable World, Unbendable Verdict
 
-rapide is a black-box verifier designed for AI agents verifying their own work and humans reviewing specifications in pull requests.
+rapide is a black-box verifier. It lets AI agents verify their own work, and guards services against regressions with scenarios humans can review in pull requests. These are [two distinct goals](#two-goals-one-kernel) on one kernel.
 
 Every non-trivial project quickly hits domain-specific verification needs that no fixed built-in catalog can anticipate — SDK-heavy clients (e.g. a patient wallet), stateful mocks (e.g. OIDC), custom binary encodings, build/conformance/bundle checks, or bespoke buses. Rather than growing a closed, protocol-by-protocol DSL, rapide adopts the **malleable software** model with a **hard line on verifier integrity**:
 
@@ -18,6 +18,46 @@ Four design principles follow:
 - **Fast and hermetic.** Single static Go binary, explicit `inherit_env` allowlists, fresh working directories, deterministic `--seed` IDs, and guaranteed process-group teardown on exit, crash, or Ctrl-C.
 - **Precise, uniform failures.** Whether an assertion fails on HTTP, a recording proxy, or a 30-line TypeScript capability, the terminal output gives the exact `file:line`, `$.path` mismatch, structured evidence, attached artifacts, logs, timeline path, and a reproducible `rerun` command.
 - **Demonstrated sensitivity.** A check that cannot fail proves nothing. Vacuity detection rejects assertion-less `Then` steps and scenarios; `rapide prove` perturbs recorded observations and runs declared `faults:` to prove every check actually catches regressions.
+
+## Two goals, one kernel
+
+rapide serves two goals that look alike and pull in different directions. Every feature must say which one it serves.
+
+- **Verify a change.** An agent in a coding session runs the SUT, drives it and looks at what it does, to find out whether the change it just made works. It has to be quick and reliable, and it must not assume in advance how the SUT works.
+- **Guard against regressions.** A committed list of scenarios confirms that the SUT still behaves as expected at service level. It runs in a coding session or in CI.
+
+| | Verify a change | Guard against regressions |
+|---|---|---|
+| **Question** | Did my change do what I meant? | Does everything we promised still work? |
+| **What to check** | Found by looking | Decided in advance, reviewed |
+| **SUT lifetime** | Stays up across many actions, restarts when the code changes | Fresh for the run, always torn down |
+| **Needs most** | Short feedback loop, free-form actions, rich observations | Repeatability, stable checks, a clear exit code |
+| **Main risk** | The agent convinces itself without having checked | Checks go stale, flaky, or are weakened to pass |
+| **What remains** | Evidence of what was observed | Scenarios and step definitions in the repository |
+
+Both use the same stone kernel: participant supervision, proxies, capabilities, the `expect`/`within`/`for`/`save` loop, timelines and precise failures. Neither gets a private path around it.
+
+**Where they meet.** A verification worth keeping becomes a scenario. The agent explores freely, then promotes what matters into the regression suite.
+
+**What a verdict means is the same in both.** Observing without checking is legitimate while exploring, and is reported as an observation. Only an evaluated expectation can be called verified. In a scenario, checking nothing stays a failure.
+
+### Where each goal stands
+
+**Guarding against regressions is built.** `rapide run`, `check` and `prove`, Gherkin, the step vocabulary, the vacuity gate, provenance and JUnit output serve it.
+
+**Verifying a change is only partly served.** An agent can write a throwaway `.feature` file and run it, using the built-in HTTP steps or its own. Three things are missing:
+
+1. **A live session.** Every run starts and stops the whole system. Nothing keeps it up between actions.
+2. **One-off actions.** Sending one request or invoking one capability takes a scenario, and a step definition for anything the built-in steps do not cover.
+3. **Observing before asserting.** `rapide run` rejects a scenario with no expectation, so there is no way to simply look.
+
+An agent that meets these gaps falls back on `curl` and its own scripts, and loses the evidence, the proxies and the kernel's verdicts.
+
+### Deciding where a feature belongs
+
+- Name the goal in the issue or the pull request. If it serves both, say how for each.
+- Do not make one goal pay for the other: exploring must not require writing Gherkin, and a suite must not depend on what a session left behind.
+- When the two conflict, separate the entry points, never the kernel.
 
 ## Architecture: Stone Kernel vs. Clay
 
@@ -120,7 +160,11 @@ rapide proves every kernel primitive against `fakesut` (`make verify`):
 
 - **M1–M2 (done):** Go CLI skeleton, Gherkin, Cucumber Expressions, CEL, subset matchers, HTTP, SUT process supervision, evidence & goldens.
 - **M2.5 (done — current):** Malleable core pivot. Protocol-agnostic `actions` and `report` kernel; universal `expect`/`within`/`for`/`save`; generalized `participants`; kernel recording `proxies`; NDJSON JSON-RPC 2.0 `capabilities` with hard-line observation-only enforcement; vacuity gate; SHA-256 provenance; `rapide prove`; self-legible `rapide schema` and `rapide actions`.
-- **Next (driven by real repositories like Glanis):**
+- **Next, to verify a change (first priority):**
+  - Watch an agent work on a real Glanis change, and note where it bypasses rapide.
+  - Design and build live sessions, one-off actions and observation without assertion from what that shows. Command names and shape are still open.
+  - Promote a verification into a scenario.
+- **Next, to guard against regressions (driven by real repositories like Glanis):**
   - Validate the malleable core end-to-end on Glanis (CI-equivalent global checks, API scenarios, wallet/SDK actors, database/backup checks).
   - Optional reusable capability packages / bundled convenience capabilities built strictly on the same public stdio/observation contract (never private kernel paths).
   - Cooperative virtual time protocol (kernel owns virtual clock; projects/SUTs opt in safely).

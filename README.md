@@ -6,6 +6,13 @@ rapide is a **malleable black-box verifier**. Projects and AI agents shape how i
 
 > **The world is clay. The judge is stone.** Capabilities return structured observations, never `passed` verdicts.
 
+It has two goals, built on the same kernel:
+
+- **Verify a change**: an agent runs and drives the system during a coding session to check that what it just did works.
+- **Guard against regressions**: a committed list of scenarios confirms, in a session or in CI, that the service still behaves as expected.
+
+Today rapide covers the second goal. The first is next: a live session an agent can act on without writing a scenario does not exist yet. [Two goals, one kernel](docs/design.md#two-goals-one-kernel) explains the difference and where each stands.
+
 ```gherkin
 Feature: Orders
 
