@@ -1,0 +1,8 @@
+FAIL  receipt.inspect (<time>)
+  assertion observation did not match
+            $.signature_valid: expected true, got false
+  expected  ccb386c29cecfc34
+  receipt   RECEIPT|v1|ord-1|Ada|2400|pending|0000000000000000
+  artifacts <out>/session-<run>/artifacts/01-ord-1-receipt.bin
+  sut log   (no output while this action ran)
+  timeline  <out>/session-<run>/timeline.jsonl

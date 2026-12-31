@@ -1,127 +1,18 @@
-# rapide: architecture & design
+# rapide: unimplemented design
 
-Status: **Milestone 2.5 (malleable core)** is built and verified against `fakesut`.
+This file tracks intended design that has not been implemented yet. Remove each item once it lands; when nothing remains, delete this file.
 
-## Vision: Malleable World, Unbendable Verdict
+## Verify a change (Goal 1)
 
-rapide is a black-box verifier designed for AI agents verifying their own work and humans reviewing specifications in pull requests.
+- **Real-world agent session study (Glanis):** Watch a coding agent verify a real change on Glanis with `rapide status` / `up` / `do` / `step` / `logs` / `restart` / `promote` / `down`, note any point where it bypasses rapide for `curl` or ad-hoc scripts, and close those gaps in the CLI or kernel.
+- **Richer promotion from live session to scenario:** Match recorded `rapide do` invocations against existing project step patterns (not only built-in HTTP steps), parameterize repeated values, and support appending directly into an existing `.feature` file without duplicate step definitions.
 
-Every non-trivial project quickly hits domain-specific verification needs that no fixed built-in catalog can anticipate — SDK-heavy clients (e.g. a patient wallet), stateful mocks (e.g. OIDC), custom binary encodings, build/conformance/bundle checks, or bespoke buses. Rather than growing a closed, protocol-by-protocol DSL, rapide adopts the **malleable software** model with a **hard line on verifier integrity**:
+## Guard against regressions (Goal 2)
 
-- **The world is clay (`.rapide/`).** Projects and their agents shape how rapide acts and observes — in any language, using the project's own SDKs and toolchains — committed directly into the repository.
-- **The judge is stone (the Go kernel).** rapide's single static binary owns process lifecycles, isolation, expectations, retries, quiet windows, vacuity checks, uniform evidence, provenance hashing, and fault-sensitivity proofs.
-- **Hard-line contract:** capabilities return **observations**, never `passed` verdicts. An agent can reshape how rapide drives and observes a system, but cannot silently weaken what green means.
+- **Validate on Glanis end-to-end:** Exercise CI-equivalent checks, API scenarios, wallet/SDK actors, and database/backup capabilities against a real multi-service repository.
+- **Packaging & CI ergonomics:** Release static binaries (goreleaser), provide a GitHub Action, and diff `.rapide/` provenance hashes against the base branch so pull requests highlight when the verifier changed alongside the SUT.
 
-Four design principles follow:
+## Shared kernel
 
-- **Self-legible.** `rapide schema` and `rapide actions` expose the full configuration grammar, action parameters, and capability wire protocol directly from the binary, so an agent dropped into a repository can mold rapide without external docs.
-- **Fast and hermetic.** Single static Go binary, explicit `inherit_env` allowlists, fresh working directories, deterministic `--seed` IDs, and guaranteed process-group teardown on exit, crash, or Ctrl-C.
-- **Precise, uniform failures.** Whether an assertion fails on HTTP, a recording proxy, or a 30-line TypeScript capability, the terminal output gives the exact `file:line`, `$.path` mismatch, structured evidence, attached artifacts, logs, timeline path, and a reproducible `rerun` command.
-- **Demonstrated sensitivity.** A check that cannot fail proves nothing. Vacuity detection rejects assertion-less `Then` steps and scenarios; `rapide prove` perturbs recorded observations and runs declared `faults:` to prove every check actually catches regressions.
-
-## Architecture: Stone Kernel vs. Clay
-
-| Layer | Where | What it owns |
-|---|---|---|
-| **Declarative clay** | `.rapide/rapide.yaml`, `steps/*.yaml`, `features/*.feature` | Gherkin scenarios, Cucumber Expressions step vocabulary, CEL templates, custom parameter types, declared faults |
-| **Programmable clay** | `.rapide/` executables (any language) | Project-local **capabilities** speaking NDJSON JSON-RPC 2.0 over stdio (actors, stateful mocks, decoders, build/CI/CLI observers, DB/bus adapters) |
-| **Stone kernel** | `rapide` Go binary | Managed participant supervision, thin HTTP recording proxies, upfront manifest & config validation (`rapide check`), universal `expect`/`within`/`for`/`save` engine, CEL + `internal/match`, vacuity gate, unified `timeline.jsonl` + artifacts + evidence gaps + surface coverage, SHA-256 provenance, `rapide prove` |
-
-### Core protocol-agnostic kernel
-
-`internal/actions` and `internal/report` contain zero protocol assumptions:
-
-- Every observing action (bundled or project capability) implements the same `Observe(ctx, sc, params) (*Result, error)` contract and returns an observation envelope (`observation`, `events`, `artifacts`, `evidence`, `gaps`, `coverage`).
-- The kernel runs the universal execution loop for every observing action:
-  - **`expect:`** evaluates CEL + JSON subset/matcher comparison via `internal/match`.
-  - **`within:`** retries with exponential backoff until `expect:` matches or the deadline expires (with a final attempt at the deadline).
-  - **`for:`** holds a quiet window — once matched, keeps re-observing to ensure the expectation stays true for the entire duration (replacing flaky `sleep` calls).
-  - **`save:`** assigns scenario variables with `{{ observation }}` in scope.
-- Bundled `http.request` and `expect.response` sit on top of this exact contract with no privileged hooks on `actions.Scenario` or `report.StepError`.
-
-## Layout in a repository
-
-```text
-.rapide/
-  rapide.yaml             # participants, proxies, capabilities, faults, vars, types, steps
-  steps/*.yaml            # optional: step vocabulary split by domain
-  features/*.feature      # plain Gherkin scenarios
-  capabilities/           # optional: project-local stdio JSON-RPC executables
-  out/                    # run output (gitignored automatically)
-    latest -> <run-id>
-    <run-id>/
-      report.json         # source of truth: summary, provenance, coverage, gaps, scenarios
-      junit.xml
-      <participant>.log   # captured output of each managed participant (e.g. sut.log)
-      cap-<name>.log      # captured stderr of each capability
-      scenarios/<nn>-<slug>/
-        timeline.jsonl    # unified time-ordered events across steps, actions, participants, proxies
-        artifacts/        # raw binary/text artifacts attached by capabilities
-```
-
-## Managed participants & recording proxies
-
-A suite may declare **zero, one, or many** managed long-lived processes under `participants:` (with `sut:` as shorthand for a participant named `sut` with `role: sut`). Zero participants is valid for CLI, build, lint, typecheck, test, or conformance suites.
-
-Startup order is deterministic and teardown runs in reverse order (whole process groups, plus `workdir: fresh` cleanup):
-
-1. **Service participants** (`role: service`) — e.g. stateful OIDC mocks, webhook sinks, local databases.
-2. **Recording proxies** (`proxies:`) — thin kernel-owned HTTP reverse proxies that forward to a target (such as `{{ participants.webhook_sink.url }}`), redact credentials, capture `traceparent`, stream `proxy_http` events onto `timeline.jsonl`, and expose `proxy.calls` for `expect:` / `within:` / `for:` assertions (with optional `trace: true` scenario attribution).
-3. **SUT participants** (`role: sut`) — can reference both `{{ participants.<name>.url }}` and `{{ proxies.<name>.url }}` in their `env:`. If a `sut` participant exits unexpectedly, remaining scenarios are skipped.
-
-Readiness probes support `path` (HTTP), `tcp` (`true` or `host:port`), `command` (polled until exit 0), or `none: true`.
-
-## Stdio JSON-RPC capability protocol (`protocol_version: 1`)
-
-Capabilities are declared under `capabilities:` in `rapide.yaml` and speak newline-delimited JSON-RPC 2.0 on stdin/stdout (writing logs to stderr):
-
-1. **`manifest`** — queried during `rapide check`, `rapide actions`, and `rapide run`. Returns `protocol_version: 1`, `name`, `description`, `lifecycle` (`"oneshot"`, `"scenario"`, or `"run"`), and `actions` with typed parameter schemas and return shapes. Action names must start with `<capability_name>.`.
-2. **`invoke`** — receives `{ action, params, context }` (where `context` carries `run_id`, `seed`, `uid`, `trace_id`, `traceparent`, `scenario`, `project_root`, `run_dir`, `scenario_dir`, `sut`, `participants`, `proxies`).
-   - **Hard-line envelope enforcement:** the result object may contain ONLY `observation`, `events`, `artifacts`, `evidence`, `gaps`, and `coverage`. Returning verdict keys (`passed`, `pass`, `ok`, `failed`, `verdict`, `success`) or any unknown top-level key fails immediately with a protocol error.
-3. **`reset`** — sent before each scenario to `lifecycle: "run"` capabilities (`-32601` method not found is ignored).
-4. **`shutdown`** — best-effort graceful shutdown before closing stdin and signalling the process group.
-
-Because manifests are static, `rapide check` validates every capability action name, required parameter, unknown parameter, and modifier duration (`within:`, `for:`) before anything executes.
-
-## Trust primitives: Vacuity, Provenance, and `rapide prove`
-
-Because AI agents can edit `.rapide/` alongside the system under test, the kernel enforces three trust layers:
-
-1. **Vacuity gate.** Every `Then` step (including `And`/`But` continuing a `Then` clause) and every scenario must evaluate at least one expectation. Otherwise it fails with `kind: "vacuous"`. `report.json` records assertion counts at step, scenario, and summary levels.
-2. **Verifier provenance.** `report.json` records SHA-256 digests of `rapide.yaml`, `steps/*.yaml`, executed `.feature` files, capability manifest JSONs, and local capability scripts, rolled into a single `provenance.verifier_hash`. CI and reviewers can immediately see when the verifier changed alongside the SUT.
-3. **`rapide prove`.** Runs the baseline suite, then:
-   - **Observation perturbation:** mutates every recorded observation (scalar perturbations, wrong types, key deletion, list resizing, inserting keys for `absent()`) and confirms every expectation rejects perturbation. Tautologies (`matches: "{{ any() }}"`, `check(true)`, empty `{}`) are reported as `ESCAPED` with `file:line` and exit code 1. Compound expressions whose output never changed across sampled perturbations are reported as `UNPROVEN` (not counted as sensitive, without failing the exit code).
-   - **Declared faults (`faults:`):** injects each declared fault's environment overrides and confirms the suite catches it (and fails any listed `expect_fail` scenarios).
-
-## CLI
-
-```text
-rapide run [flags] [paths...]    # run scenarios (.feature files, folders, or file:line)
-rapide check [flags] [paths...]  # validate config, capability manifests, and resolve every step
-rapide prove [flags] [paths...]  # prove observation sensitivity and declared faults
-rapide steps [flags]             # list step definitions with file:line sources
-rapide actions [flags]           # list core, bundled, and capability actions with schemas (--json)
-rapide schema [--json]           # print the self-contained authoring & capability protocol spec
-rapide version                   # print version
-```
-
-Exit codes: `0` passed, `1` scenario failed or proof escaped, `2` configuration/manifest/undefined step error, `3` participant/SUT failed to start, `130` interrupted.
-
-## Self-verification (`fakesut`)
-
-rapide proves every kernel primitive against `fakesut` (`make verify`):
-
-- `fakesut/main.go` serves an HTTP orders API, a custom signed binary receipt endpoint (`GET /orders/{id}/receipt`), and an async confirmation webhook, controlled by `FAKESUT_BUGS` (`wrong-status`, `wrong-total`, `never-confirm`, `cancel-twice`, `skip-auth`, `bad-receipt`, `skip-webhook`, `crash`).
-- `fakesut/.rapide/cap/receipt` is a project-local `lifecycle: "run"` stdio capability that decodes the binary receipt, attaches raw bytes as an artifact, emits events and coverage, and catches `bad-receipt`.
-- `fakesut/.rapide/mock/webhook` is a managed `service` participant behind `proxies.webhook`, catching `skip-webhook` with `within:` + `trace: true` and verifying quiet-window silence with `for: 400ms`.
-- `e2e/` verifies passing runs, every bug switch against golden files, vacuity rejection, forbidden verdict rejection, non-HTTP capability-only suites, `rapide schema`/`rapide actions`, and `rapide prove`.
-
-## Milestones
-
-- **M1–M2 (done):** Go CLI skeleton, Gherkin, Cucumber Expressions, CEL, subset matchers, HTTP, SUT process supervision, evidence & goldens.
-- **M2.5 (done — current):** Malleable core pivot. Protocol-agnostic `actions` and `report` kernel; universal `expect`/`within`/`for`/`save`; generalized `participants`; kernel recording `proxies`; NDJSON JSON-RPC 2.0 `capabilities` with hard-line observation-only enforcement; vacuity gate; SHA-256 provenance; `rapide prove`; self-legible `rapide schema` and `rapide actions`.
-- **Next (driven by real repositories like Glanis):**
-  - Validate the malleable core end-to-end on Glanis (CI-equivalent global checks, API scenarios, wallet/SDK actors, database/backup checks).
-  - Optional reusable capability packages / bundled convenience capabilities built strictly on the same public stdio/observation contract (never private kernel paths).
-  - Cooperative virtual time protocol (kernel owns virtual clock; projects/SUTs opt in safely).
-  - Packaging & CI ergonomics (goreleaser, GitHub Action, base-branch `.rapide/` provenance diffing).
+- **Reusable capability packages:** Optional bundled convenience capabilities or shareable capability packages built strictly on the public NDJSON JSON-RPC 2.0 observation contract (never private kernel paths).
+- **Cooperative virtual time protocol:** A kernel-owned virtual clock that participants and capabilities can opt into so time-dependent checks (expiry, retries, schedules) run fast and deterministically without wall-clock sleeps.
