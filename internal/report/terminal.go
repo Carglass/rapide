@@ -199,7 +199,7 @@ func (p *Printer) RunError(e *RunError, runDir string) {
 			}
 			if pr.Snippet != "" {
 				fmt.Fprintf(p.W, "  %-8s %s\n", "define", "add under steps: in your system description")
-				for _, l := range strings.Split(pr.Snippet, "\n") {
+				for l := range strings.SplitSeq(pr.Snippet, "\n") {
 					fmt.Fprintf(p.W, "  %-8s   %s\n", "", l)
 				}
 			}

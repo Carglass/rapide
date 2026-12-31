@@ -7,8 +7,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,15 +40,14 @@ type Engine struct {
 
 // New returns an engine with rapide's functions registered.
 func New() (*Engine, error) {
-	opts := []cel.EnvOption{
+	opts := slices.Concat([]cel.EnvOption{
 		cel.OptionalTypes(),
 		cel.CrossTypeNumericComparisons(true),
 		ext.Strings(),
 		ext.Encoders(),
 		ext.Math(),
 		ext.Lists(),
-	}
-	opts = append(opts, matcherFunctions()...)
+	}, matcherFunctions())
 	base, err := cel.NewEnv(opts...)
 	if err != nil {
 		return nil, err
@@ -155,11 +157,11 @@ func (e *Engine) evalExpr(src string, scope Scope) (any, error) {
 	}
 	out, _, err := prg.Eval(map[string]any(scope))
 	if err != nil {
-		return nil, fmt.Errorf("{{ %s }}: %v", src, err)
+		return nil, fmt.Errorf("{{ %s }}: %w", src, err)
 	}
 	v, err := native(out)
 	if err != nil {
-		return nil, fmt.Errorf("{{ %s }}: %v", src, err)
+		return nil, fmt.Errorf("{{ %s }}: %w", src, err)
 	}
 	return v, nil
 }
@@ -168,9 +170,7 @@ func (e *Engine) evalExpr(src string, scope Scope) (any, error) {
 // evaluated against each actual value, bound to _.
 func (e *Engine) checkMatcher(pred string, scope Scope) (*match.Matcher, error) {
 	withActual := Scope{"_": nil}
-	for k, v := range scope {
-		withActual[k] = v
-	}
+	maps.Copy(withActual, scope)
 	prg, err := e.program(pred, withActual)
 	if err != nil {
 		return nil, err
@@ -182,9 +182,7 @@ func (e *Engine) checkMatcher(pred string, scope Scope) (*match.Matcher, error) 
 				return false, "key is missing"
 			}
 			vars := map[string]any{}
-			for k, v := range withActual {
-				vars[k] = v
-			}
+			maps.Copy(vars, withActual)
 			vars["_"] = actual
 			out, _, err := prg.Eval(vars)
 			if err != nil {
@@ -236,7 +234,7 @@ func (e *Engine) program(src string, scope Scope) (cel.Program, error) {
 	}
 	prg, err := env.Program(ast)
 	if err != nil {
-		return nil, fmt.Errorf("{{ %s }}: %v", src, err)
+		return nil, fmt.Errorf("{{ %s }}: %w", src, err)
 	}
 	e.programs[key] = prg
 	return prg, nil
@@ -253,6 +251,9 @@ func native(v ref.Val) (any, error) {
 	case types.Int:
 		return int64(x), nil
 	case types.Uint:
+		if x > math.MaxInt64 {
+			return nil, fmt.Errorf("%d is too large: whole numbers go up to %d", uint64(x), int64(math.MaxInt64))
+		}
 		return int64(x), nil
 	case types.Double:
 		return float64(x), nil
@@ -263,7 +264,7 @@ func native(v ref.Val) (any, error) {
 	case types.Timestamp:
 		return x.Time, nil
 	case types.Duration:
-		return x.Duration.String(), nil
+		return x.String(), nil
 	case matcherVal:
 		return x.m, nil
 	}
@@ -327,7 +328,7 @@ func (a *adapter) NativeToValue(v any) ref.Val {
 }
 
 // matcherType is the CEL type of the values matcher functions return.
-var matcherType = types.NewOpaqueType("rapide.matcher")
+var matcherType = types.NewOpaqueType("rapide.matcher") //nolint:gochecknoglobals // CEL compares types by identity, so there must be exactly one.
 
 type matcherVal struct{ m *match.Matcher }
 
@@ -403,7 +404,11 @@ func matcherFunctions() []cel.EnvOption {
 		}}),
 		cel.Function("regex", cel.Overload("regex_matcher", []*cel.Type{cel.StringType}, matcherType,
 			cel.UnaryBinding(func(arg ref.Val) ref.Val {
-				pattern := string(arg.(types.String))
+				s, ok := arg.(types.String)
+				if !ok {
+					return types.MaybeNoSuchOverloadErr(arg)
+				}
+				pattern := string(s)
 				re, err := regexp.Compile(pattern)
 				if err != nil {
 					return types.NewErr("regex(%q): %v", pattern, err)
@@ -422,9 +427,13 @@ func matcherFunctions() []cel.EnvOption {
 			}))),
 		cel.Function("len", cel.Overload("len_matcher", []*cel.Type{cel.IntType}, matcherType,
 			cel.UnaryBinding(func(arg ref.Val) ref.Val {
-				want := int(arg.(types.Int))
+				n, ok := arg.(types.Int)
+				if !ok {
+					return types.MaybeNoSuchOverloadErr(arg)
+				}
+				want := int(n)
 				desc := fmt.Sprintf("len(%d)", want)
-				return matcherVal{&match.Matcher{Desc: desc, Fn: func(actual any, present bool) (bool, string) {
+				return matcherVal{&match.Matcher{Desc: desc, Fn: func(actual any, _ bool) (bool, string) {
 					var n int
 					switch a := actual.(type) {
 					case []any:

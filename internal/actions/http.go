@@ -21,90 +21,92 @@ import (
 // evidenceLimit caps request and response bodies kept in timeline evidence.
 const evidenceLimit = 64 << 10
 
-var httpClient = &http.Client{
-	// The system under test is observed as it answers: redirects are not followed.
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		// The system under test is observed as it answers: redirects are not followed.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
-var httpExpectKeys = []string{"status", "headers", "body", "text"}
+func httpSpecs() []*Spec {
+	return []*Spec{
+		{
+			Name:        "http.request",
+			Source:      "bundled",
+			Description: "Send an HTTP request and return {status, headers, body, text} as an observation",
+			Observes:    true,
+			Returns:     "{ status: int, headers: map<string,string>, body: any, text: string }",
+			Params: []ParamSpec{
+				{Name: "method", Type: "string", Description: "HTTP method (default GET)"},
+				{Name: "path", Type: "string", Description: "Path on the sut participant, starting with /"},
+				{Name: "url", Type: "string", Description: "Full URL (mutually exclusive with path)"},
+				{Name: "query", Type: "object", Description: "Query parameters map"},
+				{Name: "headers", Type: "object", Description: "HTTP headers map"},
+				{Name: "bearer", Type: "string", Description: "Bearer token (sets Authorization header)"},
+				{Name: "json", Type: "any", Description: "JSON request body"},
+				{Name: "body", Type: "string", Description: "Raw text request body"},
+				{Name: "timeout", Type: "duration", Description: "Per-attempt timeout (default 10s)"},
+			},
+			Validate: func(p map[string]any) error {
+				_, hasPath := p["path"]
+				_, hasURL := p["url"]
+				if hasPath == hasURL {
+					return errors.New("give exactly one of path (on the SUT) or url")
+				}
+				if path, ok := p["path"].(string); ok && !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "{{") {
+					return errors.New("path must start with /")
+				}
+				_, hasJSON := p["json"]
+				_, hasBody := p["body"]
+				if hasJSON && hasBody {
+					return errors.New("give json or body, not both")
+				}
+				return literalDuration("timeout", p["timeout"])
+			},
+			ValidateExpect:     validateHTTPExpect,
+			Normalize:          normalizeHTTPExpect,
+			SanitizeMismatches: sanitizeHTTPMismatches,
+			Observe:            httpObserve,
+		},
 
-func init() {
-	registerBuiltin(&Spec{
-		Name:        "http.request",
-		Source:      "bundled",
-		Description: "Send an HTTP request and return {status, headers, body, text} as an observation",
-		Observes:    true,
-		Returns:     "{ status: int, headers: map<string,string>, body: any, text: string }",
-		Params: []ParamSpec{
-			{Name: "method", Type: "string", Description: "HTTP method (default GET)"},
-			{Name: "path", Type: "string", Description: "Path on the sut participant, starting with /"},
-			{Name: "url", Type: "string", Description: "Full URL (mutually exclusive with path)"},
-			{Name: "query", Type: "object", Description: "Query parameters map"},
-			{Name: "headers", Type: "object", Description: "HTTP headers map"},
-			{Name: "bearer", Type: "string", Description: "Bearer token (sets Authorization header)"},
-			{Name: "json", Type: "any", Description: "JSON request body"},
-			{Name: "body", Type: "string", Description: "Raw text request body"},
-			{Name: "timeout", Type: "duration", Description: "Per-attempt timeout (default 10s)"},
+		{
+			Name:        "expect.response",
+			Source:      "bundled",
+			Description: "Check the last HTTP observation against {status, headers, body, text}",
+			Params: []ParamSpec{
+				{Name: "status", Type: "int", Description: "Expected HTTP status code or matcher"},
+				{Name: "headers", Type: "object", Description: "Expected HTTP response headers (case-insensitive keys)"},
+				{Name: "body", Type: "any", Description: "Expected JSON subset or text matcher"},
+				{Name: "text", Type: "string", Description: "Expected raw response text or matcher"},
+			},
+			Validate: func(p map[string]any) error { return validateHTTPExpect(p) },
+			Run: func(_ context.Context, sc Scenario, p map[string]any) error {
+				obs, ev := sc.ObservationByAlias("response")
+				if obs == nil {
+					return errors.New("there is no response to check yet: expect.response checks the last http.request")
+				}
+				expected, err := sc.Eval(p)
+				if err != nil {
+					return err
+				}
+				expected = normalizeHTTPExpect(expected)
+				sc.RecordAssertion(AssertionRecord{
+					Action:          "expect.response",
+					Expected:        expected,
+					Actual:          obs,
+					ExpectRaw:       p,
+					Alias:           "response",
+					RebindOnlyAlias: true,
+					Normalize:       normalizeHTTPExpect,
+				})
+				if ms := match.Match("$", expected, obs); len(ms) > 0 {
+					ms = sc.SanitizeMismatches(ms, obs)
+					return &ExpectationError{Kind: "assertion", Message: "response did not match", Mismatches: ms, Evidence: ev}
+				}
+				return nil
+			},
 		},
-		Validate: func(p map[string]any) error {
-			_, hasPath := p["path"]
-			_, hasURL := p["url"]
-			if hasPath == hasURL {
-				return fmt.Errorf("give exactly one of path (on the SUT) or url")
-			}
-			if path, ok := p["path"].(string); ok && !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "{{") {
-				return fmt.Errorf("path must start with /")
-			}
-			_, hasJSON := p["json"]
-			_, hasBody := p["body"]
-			if hasJSON && hasBody {
-				return fmt.Errorf("give json or body, not both")
-			}
-			return literalDuration("timeout", p["timeout"])
-		},
-		ValidateExpect:     validateHTTPExpect,
-		Normalize:          normalizeHTTPExpect,
-		SanitizeMismatches: sanitizeHTTPMismatches,
-		Observe:            httpObserve,
-	})
-
-	registerBuiltin(&Spec{
-		Name:        "expect.response",
-		Source:      "bundled",
-		Description: "Check the last HTTP observation against {status, headers, body, text}",
-		Params: []ParamSpec{
-			{Name: "status", Type: "int", Description: "Expected HTTP status code or matcher"},
-			{Name: "headers", Type: "object", Description: "Expected HTTP response headers (case-insensitive keys)"},
-			{Name: "body", Type: "any", Description: "Expected JSON subset or text matcher"},
-			{Name: "text", Type: "string", Description: "Expected raw response text or matcher"},
-		},
-		Validate: func(p map[string]any) error { return validateHTTPExpect(p) },
-		Run: func(_ context.Context, sc Scenario, p map[string]any) error {
-			obs, ev := sc.ObservationByAlias("response")
-			if obs == nil {
-				return fmt.Errorf("there is no response to check yet: expect.response checks the last http.request")
-			}
-			expected, err := sc.Eval(map[string]any(p))
-			if err != nil {
-				return err
-			}
-			expected = normalizeHTTPExpect(expected)
-			sc.RecordAssertion(AssertionRecord{
-				Action:          "expect.response",
-				Expected:        expected,
-				Actual:          obs,
-				ExpectRaw:       map[string]any(p),
-				Alias:           "response",
-				RebindOnlyAlias: true,
-				Normalize:       normalizeHTTPExpect,
-			})
-			if ms := match.Match("$", expected, obs); len(ms) > 0 {
-				ms = sc.SanitizeMismatches(ms, obs)
-				return &Failure{Kind: "assertion", Message: "response did not match", Mismatches: ms, Evidence: ev}
-			}
-			return nil
-		},
-	})
+	}
 }
 
 func validateHTTPExpect(raw any) error {
@@ -116,10 +118,10 @@ func validateHTTPExpect(raw any) error {
 	}
 	m, ok := raw.(map[string]any)
 	if !ok {
-		return fmt.Errorf("expected a map with status, headers, body and/or text")
+		return errors.New("expected a map with status, headers, body and/or text")
 	}
 	for k := range m {
-		if !contains(httpExpectKeys, k) {
+		if !contains([]string{"status", "headers", "body", "text"}, k) {
 			return fmt.Errorf("unknown key %q (expected status, headers, body or text)", k)
 		}
 	}
@@ -224,7 +226,7 @@ func buildHTTPRequest(sc Scenario, p map[string]any) (*httpRequestSpec, error) {
 		}
 		q, ok := v.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("query must be a map")
+			return nil, errors.New("query must be a map")
 		}
 		u, err := url.Parse(r.url)
 		if err != nil {
@@ -249,7 +251,7 @@ func buildHTTPRequest(sc Scenario, p map[string]any) (*httpRequestSpec, error) {
 		if v != nil {
 			h, ok := v.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("headers must be a map")
+				return nil, errors.New("headers must be a map")
 			}
 			for _, k := range sortedKeys(h) {
 				text, err := expr.Text(h[k])
@@ -312,7 +314,7 @@ func resolveSUTURL(sc Scenario) (string, error) {
 			return u, nil
 		}
 	}
-	return "", fmt.Errorf("http.request with path: requires a sut participant with a URL (or pass url:)")
+	return "", errors.New("http.request with path: requires a sut participant with a URL (or pass url:)")
 }
 
 func sendHTTP(ctx context.Context, r *httpRequestSpec, timeout time.Duration) (map[string]any, http.Header, []EvidenceItem, map[string]any, error) {
@@ -344,14 +346,14 @@ func sendHTTP(ctx context.Context, r *httpRequestSpec, timeout time.Duration) (m
 	}
 	req.Header = r.headers.Clone()
 	start := time.Now()
-	res, err := httpClient.Do(req)
+	res, err := newHTTPClient().Do(req)
 	if err != nil {
 		dur := time.Since(start).Milliseconds()
 		eventData["duration_ms"] = dur
 		err = unwrapURLError(err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			if ctx.Err() == context.DeadlineExceeded {
-				err = deadlineErr("no response before deadline")
+				err = deadlineError("no response before deadline")
 			} else {
 				err = fmt.Errorf("no response within %s", timeout)
 			}
@@ -370,7 +372,7 @@ func sendHTTP(ctx context.Context, r *httpRequestSpec, timeout time.Duration) (m
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			if ctx.Err() == context.DeadlineExceeded {
-				err = deadlineErr("no response before deadline")
+				err = deadlineError("no response before deadline")
 			} else {
 				err = fmt.Errorf("no response within %s", timeout)
 			}
@@ -457,12 +459,12 @@ func noMatchers(v any, where string) error {
 	return nil
 }
 
-// deadlineErr preserves context.DeadlineExceeded in the error chain while
+// deadlineError preserves context.DeadlineExceeded in the error chain while
 // keeping a concise user-facing message.
-type deadlineErr string
+type deadlineError string
 
-func (e deadlineErr) Error() string { return string(e) }
-func (e deadlineErr) Unwrap() error { return context.DeadlineExceeded }
+func (e deadlineError) Error() string { return string(e) }
+func (e deadlineError) Unwrap() error { return context.DeadlineExceeded }
 
 func isSensitiveHTTPHeader(lowerName string) bool {
 	switch lowerName {
@@ -507,14 +509,15 @@ func makeHTTPSanitizer(headerSets ...http.Header) func([]match.Mismatch, any) []
 			addSecret(strings.Join(vals, ", "))
 			for _, raw := range vals {
 				addSecret(raw)
-				if lk == "authorization" || lk == "proxy-authorization" {
+				switch lk {
+				case "authorization", "proxy-authorization":
 					if _, token, ok := strings.Cut(strings.TrimSpace(raw), " "); ok {
 						token = strings.TrimSpace(token)
 						if len(token) > 12 {
 							addSecret(token)
 						}
 					}
-				} else if lk == "set-cookie" {
+				case "set-cookie":
 					first, _, _ := strings.Cut(raw, ";")
 					first = strings.TrimSpace(first)
 					if eq := strings.IndexByte(first, '='); eq > 0 {
@@ -524,8 +527,8 @@ func makeHTTPSanitizer(headerSets ...http.Header) func([]match.Mismatch, any) []
 							addSecret(val)
 						}
 					}
-				} else if lk == "cookie" {
-					for _, part := range strings.Split(raw, ";") {
+				case "cookie":
+					for part := range strings.SplitSeq(raw, ";") {
 						part = strings.TrimSpace(part)
 						if eq := strings.IndexByte(part, '='); eq > 0 {
 							val := strings.TrimSpace(part[eq+1:])
@@ -656,8 +659,8 @@ func matchTruncateSuffix(s string) int {
 func sanitizeHTTPMismatches(ms []match.Mismatch, _ any) []match.Mismatch {
 	out := make([]match.Mismatch, len(ms))
 	for i, m := range ms {
-		if strings.HasPrefix(m.Path, "$.headers.") {
-			hdr := strings.ToLower(strings.TrimPrefix(m.Path, "$.headers."))
+		if after, ok := strings.CutPrefix(m.Path, "$.headers."); ok {
+			hdr := strings.ToLower(after)
 			if isSensitiveHTTPHeader(hdr) {
 				m.Actual = redactQuoted(m.Actual)
 				m.Expected = redactQuoted(m.Expected)
@@ -692,7 +695,7 @@ func isAlreadyRedacted(s string) bool {
 	if len(digits) == 0 {
 		return false
 	}
-	for i := 0; i < len(digits); i++ {
+	for i := range len(digits) {
 		if digits[i] < '0' || digits[i] > '9' {
 			return false
 		}
@@ -736,8 +739,7 @@ func formatDurationMS(ms int64) string {
 }
 
 func unwrapURLError(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
 		return ue.Err
 	}
 	return err

@@ -1,11 +1,14 @@
-package sut
+package sut_test
 
 import (
 	"slices"
 	"testing"
+
+	"github.com/Carglass/rapide/internal/sut"
 )
 
 func TestEnviron(t *testing.T) {
+	t.Parallel()
 	environ := []string{"PATH=/bin", "HOME=/home/a", "LC_ALL=C", "DATABASE_URL=postgres://prod", "PORT=1"}
 	set := []string{"PORT=4000"}
 	cases := []struct {
@@ -19,12 +22,13 @@ func TestEnviron(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := Environ(environ, c.inherit, set); !slices.Equal(got, c.want) {
+			t.Parallel()
+			if got := sut.Environ(environ, c.inherit, set); !slices.Equal(got, c.want) {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
 	}
-	if got := Environ(nil, []string{}, nil); got == nil {
+	if got := sut.Environ(nil, []string{}, nil); got == nil {
 		t.Error("an empty environment must not be nil: exec would pass rapide's own")
 	}
 }

@@ -46,13 +46,17 @@ type Process struct {
 }
 
 // FreePort asks the OS for a free TCP port on the loopback interface.
-func FreePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+func FreePort(ctx context.Context) (int, error) {
+	l, err := new(net.ListenConfig).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, err
 	}
 	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	addr, ok := l.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0, fmt.Errorf("listener has a non-TCP address %s", l.Addr())
+	}
+	return addr.Port, nil
 }
 
 // Environ returns the environment a process starts with: the entries of environ
@@ -209,7 +213,7 @@ func (p *Process) WaitReady(ctx context.Context, url string, status int, timeout
 		if err != nil {
 			return false, "GET " + url + ": " + rootCause(err)
 		}
-		io.Copy(io.Discard, res.Body)
+		_, _ = io.Copy(io.Discard, res.Body)
 		res.Body.Close()
 		if res.StatusCode == status {
 			return true, ""
@@ -318,7 +322,7 @@ func (p *Process) WaitReadyCommand(ctx context.Context, command []string, dir st
 func (p *Process) waitLoop(ctx context.Context, timeout time.Duration, check func(context.Context) (bool, string)) error {
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	last := "no attempt made"
+	var last string
 	for {
 		if exited, code := p.Exited(); exited {
 			select {

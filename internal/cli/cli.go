@@ -266,12 +266,15 @@ func listActions(args []string, stdout, stderr io.Writer) int {
 	specs := reg.Specs()
 	if *asJSON {
 		out := map[string]any{
-			"universal_modifiers": actions.UniversalModifiers,
+			"universal_modifiers": actions.UniversalModifiers(),
 			"actions":             specs,
 		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
+		if err := enc.Encode(out); err != nil {
+			fmt.Fprintln(stderr, err)
+			return runner.ExitConfig
+		}
 		return 0
 	}
 

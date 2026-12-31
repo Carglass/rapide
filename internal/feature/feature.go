@@ -211,6 +211,8 @@ func parseFile(path, uri string) ([]*Scenario, error) {
 				clause = "when"
 			case messages.PickleStepType_OUTCOME:
 				clause = "then"
+			case messages.PickleStepType_UNKNOWN:
+				// A step without a keyword of its own, such as *, continues the clause.
 			}
 			st.Clause = clause
 			if ps.Argument != nil {

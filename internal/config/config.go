@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -204,7 +205,6 @@ func Load(cfgPath string) (*Config, error) {
 		cfg.ProjectRoot = filepath.Dir(cfg.Dir)
 	}
 
-	var errs Errors
 	l := &loader{cfg: cfg}
 
 	data, err := os.ReadFile(abs)
@@ -229,10 +229,9 @@ func Load(cfgPath string) (*Config, error) {
 	l.builtin = true
 	l.file("builtin", builtinYAML, false)
 
-	errs = append(errs, l.errs...)
-	if len(errs) > 0 {
+	if len(l.errs) > 0 {
 		// The configuration is returned too, so later checks can report their problems at once.
-		return cfg, errs
+		return cfg, l.errs
 	}
 	return cfg, nil
 }
@@ -248,7 +247,7 @@ func (l *loader) at(n *yaml.Node) string {
 	return fmt.Sprintf("%s:%d", l.fileName, n.Line)
 }
 
-func (l *loader) fail(n *yaml.Node, format string, args ...any) {
+func (l *loader) failf(n *yaml.Node, format string, args ...any) {
 	l.errs = append(l.errs, &Error{Source: l.at(n), Msg: fmt.Sprintf(format, args...)})
 }
 
@@ -276,14 +275,14 @@ func (l *loader) file(name string, data []byte, main bool) {
 	}
 	if main {
 		if v, ok := fields["version"]; ok && v.Value != "0" {
-			l.fail(v, "unsupported version %q: this rapide reads version 0", v.Value)
+			l.failf(v, "unsupported version %q: this rapide reads version 0", v.Value)
 		}
 		if n, ok := fields["participants"]; ok {
 			l.participants(n)
 		}
 		if n, ok := fields["sut"]; ok {
 			if l.hasParticipant("sut") {
-				l.fail(n, "sut cannot be set when participants.sut is also defined")
+				l.failf(n, "sut cannot be set when participants.sut is also defined")
 			} else if p := l.participant("sut", "sut", n, true); p != nil {
 				l.cfg.SUT = p
 				l.cfg.Participants = append(l.cfg.Participants, p)
@@ -301,7 +300,7 @@ func (l *loader) file(name string, data []byte, main bool) {
 		if n, ok := fields["vars"]; ok {
 			vars, ok := l.value(n).(map[string]any)
 			if !ok {
-				l.fail(n, "vars must be a map")
+				l.failf(n, "vars must be a map")
 			} else {
 				l.cfg.Vars = vars
 			}
@@ -335,14 +334,14 @@ func resolveAlias(n *yaml.Node) *yaml.Node {
 func (l *loader) mapping(n *yaml.Node, allowed []string) map[string]*yaml.Node {
 	n = resolveAlias(n)
 	if n.Kind != yaml.MappingNode {
-		l.fail(n, "expected a map")
+		l.failf(n, "expected a map")
 		return nil
 	}
 	out := map[string]*yaml.Node{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], resolveAlias(n.Content[i+1])
 		if !contains(allowed, k.Value) {
-			l.fail(k, "unknown key %q (expected one of: %s)", k.Value, strings.Join(allowed, ", "))
+			l.failf(k, "unknown key %q (expected one of: %s)", k.Value, strings.Join(allowed, ", "))
 			continue
 		}
 		out[k.Value] = v
@@ -354,7 +353,7 @@ func validIdent(name string) bool {
 	if name == "" {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
+	for i := range len(name) {
 		c := name[i]
 		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 		if !ok {
@@ -367,18 +366,18 @@ func validIdent(name string) bool {
 func (l *loader) participants(n *yaml.Node) {
 	n = resolveAlias(n)
 	if n.Kind != yaml.MappingNode {
-		l.fail(n, "participants must map names to participant specs")
+		l.failf(n, "participants must map names to participant specs")
 		return
 	}
 	seen := map[string]bool{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], resolveAlias(n.Content[i+1])
 		if !validIdent(k.Value) {
-			l.fail(k, "participant name %q must contain only letters, digits, _ or -", k.Value)
+			l.failf(k, "participant name %q must contain only letters, digits, _ or -", k.Value)
 			continue
 		}
 		if seen[k.Value] {
-			l.fail(k, "duplicate participant %q", k.Value)
+			l.failf(k, "duplicate participant %q", k.Value)
 			continue
 		}
 		seen[k.Value] = true
@@ -418,7 +417,7 @@ func (l *loader) participant(name, defaultRole string, n *yaml.Node, isSUTSugar 
 	}
 	if r, ok := f["role"]; ok {
 		if r.Value != "sut" && r.Value != "service" {
-			l.fail(r, "%s.role must be sut or service, got %q", prefix, r.Value)
+			l.failf(r, "%s.role must be sut or service, got %q", prefix, r.Value)
 		} else {
 			p.Role = r.Value
 		}
@@ -427,7 +426,7 @@ func (l *loader) participant(name, defaultRole string, n *yaml.Node, isSUTSugar 
 		p.Command = decodeCommand(c)
 	}
 	if len(p.Command) == 0 {
-		l.fail(n, "%s.command is required, e.g. command: [go, run, ./cmd/server]", prefix)
+		l.failf(n, "%s.command is required, e.g. command: [go, run, ./cmd/server]", prefix)
 	}
 	if w, ok := f["workdir"]; ok {
 		p.Workdir = w.Value
@@ -435,7 +434,7 @@ func (l *loader) participant(name, defaultRole string, n *yaml.Node, isSUTSugar 
 	if e, ok := f["env"]; ok {
 		env, ok := l.value(e).(map[string]any)
 		if !ok {
-			l.fail(e, "%s.env must be a map of names to values", prefix)
+			l.failf(e, "%s.env must be a map of names to values", prefix)
 		}
 		for k, v := range env {
 			p.Env[k] = fmt.Sprint(v)
@@ -448,14 +447,14 @@ func (l *loader) participant(name, defaultRole string, n *yaml.Node, isSUTSugar 
 		p.NeedPort = true
 		if portNode.Value != "auto" {
 			if err := portNode.Decode(&p.Port); err != nil {
-				l.fail(portNode, "%s.port must be a number or \"auto\"", prefix)
+				l.failf(portNode, "%s.port must be a number or \"auto\"", prefix)
 			}
 		}
 	}
 	if r, ok := f["ready"]; ok {
 		l.ready(prefix, p, r)
 	} else if isSUTSugar {
-		l.fail(n, "sut.ready.path is required (or set ready.tcp, ready.command, or ready.none: true)")
+		l.failf(n, "sut.ready.path is required (or set ready.tcp, ready.command, or ready.none: true)")
 	}
 	return p
 }
@@ -468,14 +467,14 @@ func (l *loader) ready(prefix string, p *Participant, r *yaml.Node) {
 	if t, ok := rf["timeout"]; ok {
 		d, err := time.ParseDuration(t.Value)
 		if err != nil || d <= 0 {
-			l.fail(t, "ready.timeout must be a positive duration such as 30s")
+			l.failf(t, "ready.timeout must be a positive duration such as 30s")
 		} else {
 			p.Ready.Timeout = d
 		}
 	}
 	if st, ok := rf["status"]; ok {
 		if err := st.Decode(&p.Ready.Status); err != nil {
-			l.fail(st, "ready.status must be a number")
+			l.failf(st, "ready.status must be a number")
 		}
 	}
 	modes := 0
@@ -485,7 +484,7 @@ func (l *loader) ready(prefix string, p *Participant, r *yaml.Node) {
 		p.Ready.Path = pathNode.Value
 		p.NeedPort = true
 		if !strings.HasPrefix(p.Ready.Path, "/") {
-			l.fail(r, "%s.ready.path must start with /", prefix)
+			l.failf(r, "%s.ready.path must start with /", prefix)
 		}
 	}
 	if tcpNode, ok := rf["tcp"]; ok {
@@ -508,41 +507,41 @@ func (l *loader) ready(prefix string, p *Participant, r *yaml.Node) {
 		p.Ready.Kind = "command"
 		p.Ready.Command = decodeCommand(cmdNode)
 		if len(p.Ready.Command) == 0 {
-			l.fail(cmdNode, "%s.ready.command cannot be empty", prefix)
+			l.failf(cmdNode, "%s.ready.command cannot be empty", prefix)
 		}
 	}
 	if noneNode, ok := rf["none"]; ok {
 		var b bool
 		if err := noneNode.Decode(&b); err != nil {
-			l.fail(noneNode, "%s.ready.none must be true or false", prefix)
+			l.failf(noneNode, "%s.ready.none must be true or false", prefix)
 		} else if b {
 			modes++
 			p.Ready.Kind = "none"
 		}
 	}
 	if modes > 1 {
-		l.fail(r, "%s.ready: pick only one of path, tcp, command, or none", prefix)
+		l.failf(r, "%s.ready: pick only one of path, tcp, command, or none", prefix)
 	}
 	if modes == 0 && prefix == "sut" {
-		l.fail(r, "sut.ready.path is required: an HTTP path that answers once the SUT is ready, e.g. /health")
+		l.failf(r, "sut.ready.path is required: an HTTP path that answers once the SUT is ready, e.g. /health")
 	}
 }
 
 func (l *loader) proxies(n *yaml.Node) {
 	n = resolveAlias(n)
 	if n.Kind != yaml.MappingNode {
-		l.fail(n, "proxies must map names to proxy specs")
+		l.failf(n, "proxies must map names to proxy specs")
 		return
 	}
 	seen := map[string]bool{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], resolveAlias(n.Content[i+1])
 		if !validIdent(k.Value) {
-			l.fail(k, "proxy name %q must contain only letters, digits, _ or -", k.Value)
+			l.failf(k, "proxy name %q must contain only letters, digits, _ or -", k.Value)
 			continue
 		}
 		if seen[k.Value] {
-			l.fail(k, "duplicate proxy %q", k.Value)
+			l.failf(k, "duplicate proxy %q", k.Value)
 			continue
 		}
 		seen[k.Value] = true
@@ -555,11 +554,11 @@ func (l *loader) proxies(n *yaml.Node) {
 			pr.Target = t.Value
 		}
 		if pr.Target == "" {
-			l.fail(v, "proxies.%s.target is required, e.g. \"{{ participants.oidc.url }}\"", k.Value)
+			l.failf(v, "proxies.%s.target is required, e.g. \"{{ participants.oidc.url }}\"", k.Value)
 		}
 		if p, ok := f["port"]; ok {
 			if err := p.Decode(&pr.Port); err != nil {
-				l.fail(p, "proxies.%s.port must be a number", k.Value)
+				l.failf(p, "proxies.%s.port must be a number", k.Value)
 			}
 		}
 		l.cfg.Proxies = append(l.cfg.Proxies, pr)
@@ -569,18 +568,18 @@ func (l *loader) proxies(n *yaml.Node) {
 func (l *loader) capabilities(n *yaml.Node) {
 	n = resolveAlias(n)
 	if n.Kind != yaml.MappingNode {
-		l.fail(n, "capabilities must map names to capability specs")
+		l.failf(n, "capabilities must map names to capability specs")
 		return
 	}
 	seen := map[string]bool{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], resolveAlias(n.Content[i+1])
 		if !validIdent(k.Value) {
-			l.fail(k, "capability name %q must contain only letters, digits, _ or -", k.Value)
+			l.failf(k, "capability name %q must contain only letters, digits, _ or -", k.Value)
 			continue
 		}
 		if seen[k.Value] {
-			l.fail(k, "duplicate capability %q", k.Value)
+			l.failf(k, "duplicate capability %q", k.Value)
 			continue
 		}
 		seen[k.Value] = true
@@ -598,7 +597,7 @@ func (l *loader) capabilities(n *yaml.Node) {
 			c.Command = decodeCommand(cmd)
 		}
 		if len(c.Command) == 0 {
-			l.fail(v, "capabilities.%s.command is required", k.Value)
+			l.failf(v, "capabilities.%s.command is required", k.Value)
 		}
 		if w, ok := f["workdir"]; ok {
 			c.Workdir = w.Value
@@ -606,7 +605,7 @@ func (l *loader) capabilities(n *yaml.Node) {
 		if e, ok := f["env"]; ok {
 			env, ok := l.value(e).(map[string]any)
 			if !ok {
-				l.fail(e, "capabilities.%s.env must be a map of names to values", k.Value)
+				l.failf(e, "capabilities.%s.env must be a map of names to values", k.Value)
 			}
 			for ek, ev := range env {
 				c.Env[ek] = fmt.Sprint(ev)
@@ -618,7 +617,7 @@ func (l *loader) capabilities(n *yaml.Node) {
 		if t, ok := f["timeout"]; ok {
 			d, err := time.ParseDuration(t.Value)
 			if err != nil || d <= 0 {
-				l.fail(t, "capabilities.%s.timeout must be a positive duration such as 30s", k.Value)
+				l.failf(t, "capabilities.%s.timeout must be a positive duration such as 30s", k.Value)
 			} else {
 				c.Timeout = d
 			}
@@ -630,7 +629,7 @@ func (l *loader) capabilities(n *yaml.Node) {
 func (l *loader) faults(n *yaml.Node) {
 	n = resolveAlias(n)
 	if n.Kind != yaml.SequenceNode {
-		l.fail(n, "faults must be a list of fault definitions")
+		l.failf(n, "faults must be a list of fault definitions")
 		return
 	}
 	seen := map[string]bool{}
@@ -644,30 +643,31 @@ func (l *loader) faults(n *yaml.Node) {
 		if nm, ok := f["name"]; ok {
 			fl.Name = nm.Value
 		}
-		if fl.Name == "" {
-			l.fail(item, "fault.name is required")
-		} else if !validIdent(fl.Name) {
-			l.fail(item, "fault name %q must contain only letters, digits, _ or -", fl.Name)
-		} else if seen[fl.Name] {
-			l.fail(item, "duplicate fault %q", fl.Name)
-		} else {
+		switch {
+		case fl.Name == "":
+			l.failf(item, "fault.name is required")
+		case !validIdent(fl.Name):
+			l.failf(item, "fault name %q must contain only letters, digits, _ or -", fl.Name)
+		case seen[fl.Name]:
+			l.failf(item, "duplicate fault %q", fl.Name)
+		default:
 			seen[fl.Name] = true
 		}
 		if e, ok := f["env"]; ok {
 			env, ok := l.value(e).(map[string]any)
 			if !ok {
-				l.fail(e, "fault %q: env must be a map of names to values", fl.Name)
+				l.failf(e, "fault %q: env must be a map of names to values", fl.Name)
 			}
 			for k, v := range env {
 				fl.Env[k] = fmt.Sprint(v)
 			}
 		}
 		if len(fl.Env) == 0 {
-			l.fail(item, "fault %q: env is required (the environment variables that inject the fault)", fl.Name)
+			l.failf(item, "fault %q: env is required (the environment variables that inject the fault)", fl.Name)
 		}
 		if ef, ok := f["expect_fail"]; ok {
 			if err := ef.Decode(&fl.ExpectFail); err != nil {
-				l.fail(ef, "fault %q: expect_fail must be a list of scenario names", fl.Name)
+				l.failf(ef, "fault %q: expect_fail must be a list of scenario names", fl.Name)
 			}
 		}
 		l.cfg.Faults = append(l.cfg.Faults, fl)
@@ -678,13 +678,13 @@ func (l *loader) inheritEnv(field string, ie *yaml.Node) []string {
 	ie = resolveAlias(ie)
 	out := []string{}
 	if ie.Kind != yaml.SequenceNode {
-		l.fail(ie, "%s must be a list of variable names, e.g. [PATH, HOME]", field)
+		l.failf(ie, "%s must be a list of variable names, e.g. [PATH, HOME]", field)
 		return out
 	}
 	for _, item := range ie.Content {
 		item = resolveAlias(item)
 		if _, err := path.Match(item.Value, ""); item.Kind != yaml.ScalarNode || item.Value == "" || err != nil {
-			l.fail(item, "%s: %q is not a variable name or pattern (use names, and * or ? as wildcards)", field, item.Value)
+			l.failf(item, "%s: %q is not a variable name or pattern (use names, and * or ? as wildcards)", field, item.Value)
 			continue
 		}
 		out = append(out, item.Value)
@@ -703,14 +703,15 @@ func decodeCommand(c *yaml.Node) []string {
 		return out
 	case yaml.ScalarNode:
 		return strings.Fields(c.Value)
+	default:
+		return nil
 	}
-	return nil
 }
 
 func (l *loader) types(n *yaml.Node) {
 	n = resolveAlias(n)
 	if n.Kind != yaml.MappingNode {
-		l.fail(n, "types must map type names to regular expressions")
+		l.failf(n, "types must map type names to regular expressions")
 		return
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
@@ -719,36 +720,35 @@ func (l *loader) types(n *yaml.Node) {
 	}
 }
 
-var stepKeys = []string{"given", "when", "then", "step"}
-
 func (l *loader) steps(n *yaml.Node) {
 	n = resolveAlias(n)
 	if n.Kind != yaml.SequenceNode {
-		l.fail(n, "steps must be a list")
+		l.failf(n, "steps must be a list")
 		return
 	}
+	keywords := []string{"given", "when", "then", "step"}
 	for _, item := range n.Content {
 		item = resolveAlias(item)
-		f := l.mapping(item, append(append([]string{}, stepKeys...), "params", "do"))
+		f := l.mapping(item, append(slices.Clone(keywords), "params", "do"))
 		if f == nil {
 			continue
 		}
 		def := &StepDef{Source: l.at(item), Builtin: l.builtin}
-		for _, k := range stepKeys {
+		for _, k := range keywords {
 			if p, ok := f[k]; ok {
 				if def.Keyword != "" {
-					l.fail(p, "a step has one of given, when, then or step, not several")
+					l.failf(p, "a step has one of given, when, then or step, not several")
 				}
 				def.Keyword, def.Pattern = k, p.Value
 			}
 		}
 		if def.Keyword == "" {
-			l.fail(item, "a step needs a pattern under given, when, then or step")
+			l.failf(item, "a step needs a pattern under given, when, then or step")
 			continue
 		}
 		if p, ok := f["params"]; ok {
 			if err := p.Decode(&def.Params); err != nil {
-				l.fail(p, "params must be a list of names")
+				l.failf(p, "params must be a list of names")
 			}
 		}
 		if d, ok := f["do"]; ok {
@@ -761,14 +761,14 @@ func (l *loader) steps(n *yaml.Node) {
 func (l *loader) actions(n *yaml.Node) []*Action {
 	n = resolveAlias(n)
 	if n.Kind != yaml.SequenceNode {
-		l.fail(n, "do must be a list of actions, e.g. - http.request: {...}")
+		l.failf(n, "do must be a list of actions, e.g. - http.request: {...}")
 		return nil
 	}
 	var out []*Action
 	for _, item := range n.Content {
 		item = resolveAlias(item)
 		if item.Kind != yaml.MappingNode || len(item.Content) != 2 {
-			l.fail(item, "each action is a map with exactly one key, the action name, e.g. - http.request: {...}")
+			l.failf(item, "each action is a map with exactly one key, the action name, e.g. - http.request: {...}")
 			continue
 		}
 		out = append(out, &Action{
@@ -784,7 +784,7 @@ func (l *loader) actions(n *yaml.Node) []*Action {
 func (l *loader) value(n *yaml.Node) any {
 	var v any
 	if err := n.Decode(&v); err != nil {
-		l.fail(n, "%v", err)
+		l.failf(n, "%v", err)
 		return nil
 	}
 	return normalize(v)
@@ -815,18 +815,12 @@ func normalize(v any) any {
 }
 
 func cleanYAMLError(err error) string {
-	var te *yaml.TypeError
-	if errors.As(err, &te) {
+	if te, ok := errors.AsType[*yaml.TypeError](err); ok {
 		return strings.Join(te.Errors, "; ")
 	}
 	return strings.TrimPrefix(err.Error(), "yaml: ")
 }
 
 func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, s)
 }

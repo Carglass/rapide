@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -298,7 +300,7 @@ func checkAssertionSensitivity(expected, actual any, reeval func(mutated any) (a
 			}
 		}
 	}
-	if reason := checkNodeSensitivity("$", expected, actual, actual, func(mutated any) any { return mutated }, expected, reeval, leafCands, sanitize); reason != "" {
+	if reason := checkNodeSensitivity("$", expected, actual, func(mutated any) any { return mutated }, expected, reeval, leafCands, sanitize); reason != "" {
 		return reason
 	}
 	return ""
@@ -326,11 +328,11 @@ func evalForMatch(rootExpected any, mutatedRoot any, reeval func(any) (any, erro
 	return rootExpected, true
 }
 
-func checkNodeSensitivity(path string, exp, act, rootActual any, rebuild func(any) any, rootExpected any, reeval func(any) (any, error), leafCands func(any) []any, sanitize func([]match.Mismatch, any) []match.Mismatch) string {
+func checkNodeSensitivity(path string, exp, act any, rebuild func(any) any, rootExpected any, reeval func(any) (any, error), leafCands func(any) []any, sanitize func([]match.Mismatch, any) []match.Mismatch) string {
 	switch e := exp.(type) {
 	case map[string]any:
 		if len(e) == 0 {
-			return fmt.Sprintf("%s is an empty map {}, which matches any object", path)
+			return path + " is an empty map {}, which matches any object"
 		}
 		actMap, ok := act.(map[string]any)
 		if !ok {
@@ -374,7 +376,7 @@ func checkNodeSensitivity(path string, exp, act, rootActual any, rebuild func(an
 				cp[k] = newVal
 				return rebuild(cp)
 			}
-			if reason := checkNodeSensitivity(childPath, subExp, subAct, rootActual, childRebuild, rootExpected, reeval, leafCands, sanitize); reason != "" {
+			if reason := checkNodeSensitivity(childPath, subExp, subAct, childRebuild, rootExpected, reeval, leafCands, sanitize); reason != "" {
 				return reason
 			}
 		}
@@ -390,7 +392,7 @@ func checkNodeSensitivity(path string, exp, act, rootActual any, rebuild func(an
 			mutRoot := rebuild([]any{"__rapide_mutated__"})
 			if effExp, ok := evalForMatch(rootExpected, mutRoot, reeval); ok {
 				if ms := match.Match("$", effExp, mutRoot); len(ms) == 0 {
-					return fmt.Sprintf("%s ([]) stayed green when an element was added", path)
+					return path + " ([]) stayed green when an element was added"
 				}
 			}
 			return ""
@@ -413,7 +415,7 @@ func checkNodeSensitivity(path string, exp, act, rootActual any, rebuild func(an
 				cp[idx] = newVal
 				return rebuild(cp)
 			}
-			if reason := checkNodeSensitivity(fmt.Sprintf("%s[%d]", path, idx), e[idx], actList[idx], rootActual, elemRebuild, rootExpected, reeval, leafCands, sanitize); reason != "" {
+			if reason := checkNodeSensitivity(fmt.Sprintf("%s[%d]", path, idx), e[idx], actList[idx], elemRebuild, rootExpected, reeval, leafCands, sanitize); reason != "" {
 				return reason
 			}
 		}
@@ -481,9 +483,7 @@ func checkValueCoupledToSource(eng *expr.Engine, snap expr.Scope, valRaw, expRaw
 				return false
 			}
 			scCopy := make(expr.Scope, len(snap)+len(rebindNames))
-			for k, v := range snap {
-				scCopy[k] = v
-			}
+			maps.Copy(scCopy, snap)
 			for _, name := range rebindNames {
 				scCopy[name] = mutSrc
 			}
@@ -570,9 +570,7 @@ func checkValueCoupledToSource(eng *expr.Engine, snap expr.Scope, valRaw, expRaw
 			return false
 		}
 		scCopy := make(expr.Scope, len(snap)+len(rebindNames))
-		for k, v := range snap {
-			scCopy[k] = v
-		}
+		maps.Copy(scCopy, snap)
 		for _, name := range rebindNames {
 			scCopy[name] = mutSrc
 		}
@@ -711,7 +709,7 @@ func visitObservationMutations(v any, extraCandidates []any, yield func(any) boo
 		}
 		sort.Strings(scalarKeys)
 		sort.Strings(containerKeys)
-		ordered := append(scalarKeys, containerKeys...)
+		ordered := slices.Concat(scalarKeys, containerKeys)
 		for _, k := range ordered {
 			cont := visitObservationMutations(x[k], extraCandidates, func(mv any) bool {
 				cp := cloneMap(x)
@@ -798,8 +796,6 @@ func perturbScalar(actual any, extraCandidates []any) []any {
 
 func cloneMap(m map[string]any) map[string]any {
 	cp := make(map[string]any, len(m))
-	for k, v := range m {
-		cp[k] = v
-	}
+	maps.Copy(cp, m)
 	return cp
 }

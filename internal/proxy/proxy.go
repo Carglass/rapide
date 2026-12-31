@@ -97,7 +97,7 @@ type Instance struct {
 
 // Start opens a loopback listener that forwards to targetURL while recording
 // every request and response.
-func Start(name, targetURL string, port int) (*Instance, error) {
+func Start(ctx context.Context, name, targetURL string, port int) (*Instance, error) {
 	u, err := url.Parse(targetURL)
 	if err != nil {
 		return nil, fmt.Errorf("proxy %q target %q: %w", name, targetURL, err)
@@ -106,11 +106,16 @@ func Start(name, targetURL string, port int) (*Instance, error) {
 		return nil, fmt.Errorf("proxy %q target %q must be a full http(s) URL", name, targetURL)
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	ln, err := net.Listen("tcp", addr)
+	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("proxy %q listen %s: %w", name, addr, err)
 	}
-	actualPort := ln.Addr().(*net.TCPAddr).Port
+	tcp, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		ln.Close()
+		return nil, fmt.Errorf("proxy %q listens on a non-TCP address %s", name, ln.Addr())
+	}
+	actualPort := tcp.Port
 	inst := &Instance{
 		Name:   name,
 		Target: targetURL,
@@ -118,17 +123,24 @@ func Start(name, targetURL string, port int) (*Instance, error) {
 		URL:    fmt.Sprintf("http://127.0.0.1:%d", actualPort),
 	}
 
-	rp := httputil.NewSingleHostReverseProxy(u)
-	origDirector := rp.Director
-	rp.Director = func(req *http.Request) {
-		origDirector(req)
-		req.Host = u.Host
-	}
+	rp := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+		// Forward what the caller sent. Rewrite drops forwarding headers and
+		// malformed query parameters unless they are copied back.
+		pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+		for _, h := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+			if v, ok := pr.In.Header[h]; ok {
+				pr.Out.Header[h] = v
+			}
+		}
+		pr.SetURL(u)
+		pr.Out.Host = u.Host
+	}}
 	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
 		http.Error(w, "rapide proxy upstream error: "+err.Error(), http.StatusBadGateway)
 	}
 
 	inst.srv = &http.Server{
+		ReadHeaderTimeout: 30 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			inst.handle(rp, w, r)
 		}),
@@ -341,6 +353,7 @@ func RegisterAction(reg *actions.Registry, proxies map[string]*Instance, declare
 
 type responseRecorder struct {
 	http.ResponseWriter
+
 	status int
 	body   bytes.Buffer
 }

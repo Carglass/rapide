@@ -31,22 +31,22 @@ type Match struct {
 	Args map[string]any
 }
 
-// Undefined means no definition matches a step.
-type Undefined struct {
+// UndefinedError means no definition matches a step.
+type UndefinedError struct {
 	Text    string
 	Closest []*config.StepDef
 	Snippet string
 }
 
-func (u *Undefined) Error() string { return "undefined step: " + u.Text }
+func (u *UndefinedError) Error() string { return "undefined step: " + u.Text }
 
-// Ambiguous means several of the project's definitions match a step.
-type Ambiguous struct {
+// AmbiguousError means several of the project's definitions match a step.
+type AmbiguousError struct {
 	Text string
 	Defs []*config.StepDef
 }
 
-func (a *Ambiguous) Error() string { return "ambiguous step: " + a.Text }
+func (a *AmbiguousError) Error() string { return "ambiguous step: " + a.Text }
 
 // placeholders returns the {name} parameters of a Cucumber Expression, in
 // order, skipping escaped braces.
@@ -87,7 +87,7 @@ func New(cfg *config.Config) (*Registry, error) {
 			continue
 		}
 		pt, err := ce.NewParameterType(t.Name, []*regexp.Regexp{re}, "string",
-			func(args ...*string) interface{} {
+			func(args ...*string) any {
 				if len(args) == 0 || args[0] == nil {
 					return ""
 				}
@@ -161,9 +161,9 @@ func (r *Registry) Find(text string) (*Match, error) {
 	case 1:
 		return candidates[0], nil
 	case 0:
-		return nil, &Undefined{Text: text, Closest: r.closest(text, 3), Snippet: r.Snippet(text)}
+		return nil, &UndefinedError{Text: text, Closest: r.closest(text, 3), Snippet: r.Snippet(text)}
 	}
-	amb := &Ambiguous{Text: text}
+	amb := &AmbiguousError{Text: text}
 	for _, m := range candidates {
 		amb.Defs = append(amb.Defs, m.Def)
 	}
@@ -265,8 +265,8 @@ func exampleNames(n int) []string {
 }
 
 func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
+	if before, _, ok := strings.Cut(s, "\n"); ok {
+		return before
 	}
 	return s
 }

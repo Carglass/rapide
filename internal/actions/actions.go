@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -132,15 +133,15 @@ type Scenario interface {
 	Context() RunContext
 }
 
-// Failure is an expectation the system under test did not meet (or a vacuity violation).
-type Failure struct {
+// ExpectationError is an expectation the system under test did not meet (or a vacuity violation).
+type ExpectationError struct {
 	Kind       string // "assertion" (default) or "vacuous"
 	Message    string
 	Mismatches []match.Mismatch
 	Evidence   []EvidenceItem
 }
 
-func (f *Failure) Error() string {
+func (f *ExpectationError) Error() string {
 	if len(f.Mismatches) == 0 {
 		return f.Message
 	}
@@ -173,24 +174,23 @@ type Spec struct {
 }
 
 // UniversalModifiers are accepted on every observing action (built-in or capability).
-var UniversalModifiers = []ParamSpec{
-	{Name: "expect", Type: "any", Description: "Expected observation (JSON subset + CEL matchers); evaluated by the kernel"},
-	{Name: "within", Type: "duration", Description: "Retry until expect matches or deadline elapses (requires expect)"},
-	{Name: "for", Type: "duration", Description: "Quiet window: observation must stay matching for this duration (requires expect)"},
-	{Name: "save", Type: "object", Description: "Map of scenario targets to CEL templates (observation is in scope)"},
-}
-
-var universalModifierSet = map[string]bool{
-	"expect": true, "within": true, "for": true, "save": true,
+func UniversalModifiers() []ParamSpec {
+	return []ParamSpec{
+		{Name: "expect", Type: "any", Description: "Expected observation (JSON subset + CEL matchers); evaluated by the kernel"},
+		{Name: "within", Type: "duration", Description: "Retry until expect matches or deadline elapses (requires expect)"},
+		{Name: "for", Type: "duration", Description: "Quiet window: observation must stay matching for this duration (requires expect)"},
+		{Name: "save", Type: "object", Description: "Map of scenario targets to CEL templates (observation is in scope)"},
+	}
 }
 
 // IsUniversalModifier reports whether name is reserved for kernel modifiers.
-func IsUniversalModifier(name string) bool { return universalModifierSet[name] }
-
-var builtins []*Spec
-
-func registerBuiltin(s *Spec) {
-	builtins = append(builtins, s)
+func IsUniversalModifier(name string) bool {
+	switch name {
+	case "expect", "within", "for", "save":
+		return true
+	default:
+		return false
+	}
 }
 
 // Registry holds all actions available for a run (core, bundled, and project capabilities).
@@ -201,7 +201,7 @@ type Registry struct {
 // NewRegistry returns a Registry pre-populated with core and bundled actions.
 func NewRegistry() *Registry {
 	r := &Registry{specs: map[string]*Spec{}}
-	for _, s := range builtins {
+	for _, s := range slices.Concat(coreSpecs(), httpSpecs()) {
 		r.specs[s.Name] = s
 	}
 	return r
@@ -275,7 +275,7 @@ func (r *Registry) ValidateAction(a *config.Action) error {
 			paramSpecs[p.Name] = p
 		}
 		if spec.Observes {
-			for _, m := range UniversalModifiers {
+			for _, m := range UniversalModifiers() {
 				if !allowedSet[m.Name] {
 					allowed = append(allowed, m.Name)
 					allowedSet[m.Name] = true
@@ -381,7 +381,7 @@ func ValidateValueType(p ParamSpec, val any) error {
 		}
 		d, err := time.ParseDuration(s)
 		if err != nil {
-			return fmt.Errorf("%s: %v (use a duration such as 2s)", p.Name, err)
+			return fmt.Errorf("%s: %w (use a duration such as 2s)", p.Name, err)
 		}
 		if d < 0 {
 			return fmt.Errorf("%s must be non-negative, got %s", p.Name, s)
@@ -475,7 +475,8 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 		var evaluatedExpected any
 		var evaluated bool
 		late := attemptExpired && obsErr == nil && time.Now().After(deadline)
-		if obsErr == nil && !late {
+		switch {
+		case obsErr == nil && !late:
 			if res == nil {
 				res = &Result{}
 				lastResult = res
@@ -560,7 +561,7 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 						Normalize:    spec.Normalize,
 					})
 				}
-				return &Failure{
+				return &ExpectationError{
 					Kind:       "assertion",
 					Message:    fmt.Sprintf("expectation did not hold for %s (failed on attempt %d)", quiet, attempt),
 					Mismatches: mismatches,
@@ -568,7 +569,7 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 				}
 			}
 			matchSince = time.Time{}
-		} else if obsErr != nil {
+		case obsErr != nil:
 			// Only reclassify as a deadline timeout when Observe itself failed due
 			// to the deadline, never masking a fatal capability protocol violation
 			// or a genuine transport/retryable error near the deadline.
@@ -595,7 +596,7 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 				lastEvalResult = nil
 			}
 			matchSince = time.Time{}
-		} else if late {
+		case late:
 			obsErr = &ObserveError{Err: fmt.Errorf("observation exceeded within deadline of %s", within)}
 			matchSince = time.Time{}
 		}
@@ -696,7 +697,7 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 		if within > 0 {
 			msg = fmt.Sprintf("%s, still after %s (%d attempts)", msg, within, attempt)
 		}
-		return &Failure{Kind: kind, Message: msg, Mismatches: mismatches, Evidence: ev}
+		return &ExpectationError{Kind: kind, Message: msg, Mismatches: mismatches, Evidence: ev}
 	}
 }
 
@@ -749,7 +750,7 @@ func obsScope(obs any, alias string) map[string]any {
 func stripModifiers(p map[string]any) map[string]any {
 	out := make(map[string]any, len(p))
 	for k, v := range p {
-		if universalModifierSet[k] {
+		if IsUniversalModifier(k) {
 			continue
 		}
 		out[k] = v
@@ -757,76 +758,78 @@ func stripModifiers(p map[string]any) map[string]any {
 	return out
 }
 
-func init() {
-	registerBuiltin(&Spec{
-		Name:        "set",
-		Source:      "core",
-		Description: "Assign scenario variables using CEL templates",
-		Freeform:    true,
-		Run: func(_ context.Context, sc Scenario, params map[string]any) error {
-			return saveAllWith(sc, params, nil)
+func coreSpecs() []*Spec {
+	return []*Spec{
+		{
+			Name:        "set",
+			Source:      "core",
+			Description: "Assign scenario variables using CEL templates",
+			Freeform:    true,
+			Run: func(_ context.Context, sc Scenario, params map[string]any) error {
+				return saveAllWith(sc, params, nil)
+			},
 		},
-	})
-	registerBuiltin(&Spec{
-		Name:        "expect.value",
-		Source:      "core",
-		Description: "Check any evaluated value against a subset/matcher expectation",
-		Params: []ParamSpec{
-			{Name: "value", Type: "any", Required: true, Description: "Value or CEL expression to check"},
-			{Name: "matches", Type: "any", Required: true, Description: "Expected value, subset map, or CEL matcher"},
+		{
+			Name:        "expect.value",
+			Source:      "core",
+			Description: "Check any evaluated value against a subset/matcher expectation",
+			Params: []ParamSpec{
+				{Name: "value", Type: "any", Required: true, Description: "Value or CEL expression to check"},
+				{Name: "matches", Type: "any", Required: true, Description: "Expected value, subset map, or CEL matcher"},
+			},
+			Run: func(_ context.Context, sc Scenario, p map[string]any) error {
+				actual, err := sc.Eval(p["value"])
+				if err != nil {
+					return err
+				}
+				expected, err := sc.Eval(p["matches"])
+				if err != nil {
+					return err
+				}
+				sc.RecordAssertion(AssertionRecord{
+					Action:    "expect.value",
+					Expected:  expected,
+					Actual:    actual,
+					ValueRaw:  p["value"],
+					ExpectRaw: p["matches"],
+				})
+				if ms := match.Match("$", expected, actual); len(ms) > 0 {
+					ms = sc.SanitizeMismatches(ms, actual)
+					return &ExpectationError{Kind: "assertion", Message: "value did not match", Mismatches: ms}
+				}
+				return nil
+			},
 		},
-		Run: func(_ context.Context, sc Scenario, p map[string]any) error {
-			actual, err := sc.Eval(p["value"])
-			if err != nil {
-				return err
-			}
-			expected, err := sc.Eval(p["matches"])
-			if err != nil {
-				return err
-			}
-			sc.RecordAssertion(AssertionRecord{
-				Action:    "expect.value",
-				Expected:  expected,
-				Actual:    actual,
-				ValueRaw:  p["value"],
-				ExpectRaw: p["matches"],
-			})
-			if ms := match.Match("$", expected, actual); len(ms) > 0 {
-				ms = sc.SanitizeMismatches(ms, actual)
-				return &Failure{Kind: "assertion", Message: "value did not match", Mismatches: ms}
-			}
-			return nil
+		{
+			Name:        "expect.last",
+			Source:      "core",
+			Description: "Check the most recent observation returned by any action or capability",
+			Params: []ParamSpec{
+				{Name: "matches", Type: "any", Required: true, Description: "Expected value, subset map, or CEL matcher"},
+			},
+			Run: func(_ context.Context, sc Scenario, p map[string]any) error {
+				obs, ev := sc.LastObservation()
+				if obs == nil {
+					return errors.New("there is no observation to check yet: expect.last checks the most recent observing action")
+				}
+				expected, err := sc.Eval(p["matches"])
+				if err != nil {
+					return err
+				}
+				sc.RecordAssertion(AssertionRecord{
+					Action:    "expect.last",
+					Expected:  expected,
+					Actual:    obs,
+					ExpectRaw: p["matches"],
+				})
+				if ms := match.Match("$", expected, obs); len(ms) > 0 {
+					ms = sc.SanitizeMismatches(ms, obs)
+					return &ExpectationError{Kind: "assertion", Message: "observation did not match", Mismatches: ms, Evidence: ev}
+				}
+				return nil
+			},
 		},
-	})
-	registerBuiltin(&Spec{
-		Name:        "expect.last",
-		Source:      "core",
-		Description: "Check the most recent observation returned by any action or capability",
-		Params: []ParamSpec{
-			{Name: "matches", Type: "any", Required: true, Description: "Expected value, subset map, or CEL matcher"},
-		},
-		Run: func(_ context.Context, sc Scenario, p map[string]any) error {
-			obs, ev := sc.LastObservation()
-			if obs == nil {
-				return fmt.Errorf("there is no observation to check yet: expect.last checks the most recent observing action")
-			}
-			expected, err := sc.Eval(p["matches"])
-			if err != nil {
-				return err
-			}
-			sc.RecordAssertion(AssertionRecord{
-				Action:    "expect.last",
-				Expected:  expected,
-				Actual:    obs,
-				ExpectRaw: p["matches"],
-			})
-			if ms := match.Match("$", expected, obs); len(ms) > 0 {
-				ms = sc.SanitizeMismatches(ms, obs)
-				return &Failure{Kind: "assertion", Message: "observation did not match", Mismatches: ms, Evidence: ev}
-			}
-			return nil
-		},
-	})
+	}
 }
 
 func saveAllWith(sc Scenario, targets map[string]any, extra map[string]any) error {
@@ -890,7 +893,7 @@ func literalDuration(name string, raw any) error {
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return fmt.Errorf("%s: %v (use a duration such as 2s)", name, err)
+		return fmt.Errorf("%s: %w (use a duration such as 2s)", name, err)
 	}
 	if d < 0 {
 		return fmt.Errorf("%s must be non-negative, got %s", name, s)
@@ -907,7 +910,7 @@ func DecodeJSON(data []byte) (any, error) {
 		return nil, err
 	}
 	if dec.More() {
-		return nil, fmt.Errorf("unexpected data after the JSON value")
+		return nil, errors.New("unexpected data after the JSON value")
 	}
 	return numbers(v), nil
 }
@@ -951,10 +954,5 @@ func Redact(v string) string {
 }
 
 func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, s)
 }

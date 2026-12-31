@@ -1,15 +1,18 @@
-package expr
+package expr_test
 
 import (
+	"math"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/Carglass/rapide/internal/expr"
 	"github.com/Carglass/rapide/internal/match"
 )
 
-func eval(t *testing.T, tmpl any, scope Scope) any {
+func eval(t *testing.T, tmpl any, scope expr.Scope) any {
 	t.Helper()
-	e, err := New()
+	e, err := expr.New()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -21,7 +24,8 @@ func eval(t *testing.T, tmpl any, scope Scope) any {
 }
 
 func TestTemplates(t *testing.T) {
-	scope := Scope{
+	t.Parallel()
+	scope := expr.Scope{
 		"name":     "Ada",
 		"qty":      int64(3),
 		"patients": map[string]any{"Ada": "p-1"},
@@ -51,15 +55,17 @@ func TestTemplates(t *testing.T) {
 }
 
 func TestUndeclaredVariableListsScope(t *testing.T) {
-	e, _ := New()
-	_, err := e.Eval("{{ patient }}", Scope{"patients": map[string]any{}})
+	t.Parallel()
+	e, _ := expr.New()
+	_, err := e.Eval("{{ patient }}", expr.Scope{"patients": map[string]any{}})
 	if err == nil || !strings.Contains(err.Error(), "variables in scope: patients") {
 		t.Fatalf("got %v", err)
 	}
 }
 
 func TestMatchers(t *testing.T) {
-	scope := Scope{"limit": int64(10)}
+	t.Parallel()
+	scope := expr.Scope{"limit": int64(10)}
 	cases := []struct {
 		expected string
 		actual   any
@@ -94,25 +100,43 @@ func TestMatchers(t *testing.T) {
 }
 
 func TestMatchersInsideVariables(t *testing.T) {
+	t.Parallel()
 	// A doc string holding matchers is a variable expressions can pass along.
 	doc := map[string]any{"id": &match.Matcher{Desc: "uuid()"}}
-	got := eval(t, "{{ docstring }}", Scope{"docstring": doc})
+	got := eval(t, "{{ docstring }}", expr.Scope{"docstring": doc})
 	if m, ok := got.(map[string]any)["id"].(*match.Matcher); !ok || m.Desc != "uuid()" {
 		t.Fatalf("got %#v", got)
 	}
 }
 
 func TestMatcherInTextIsAnError(t *testing.T) {
-	e, _ := New()
-	if _, err := e.Eval("id {{ uuid() }}", Scope{}); err == nil {
+	t.Parallel()
+	e, _ := expr.New()
+	if _, err := e.Eval("id {{ uuid() }}", expr.Scope{}); err == nil {
 		t.Fatal("want an error")
 	}
 }
 
 func TestUUID4(t *testing.T) {
-	a := eval(t, "{{ uuid4() }}", Scope{})
-	b := eval(t, "{{ uuid4() }}", Scope{})
-	if !uuidPattern.MatchString(a.(string)) || a == b || a.(string)[14] != '4' {
+	t.Parallel()
+	uuid4 := regexp.MustCompile(`^"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"$`)
+	a := eval(t, "{{ uuid4() }}", expr.Scope{})
+	b := eval(t, "{{ uuid4() }}", expr.Scope{})
+	if !uuid4.MatchString(match.Format(a)) || a == b {
 		t.Fatalf("got %v and %v", a, b)
+	}
+}
+
+func TestUnsignedBeyondInt64IsAnError(t *testing.T) {
+	t.Parallel()
+	if got := eval(t, "{{ 9223372036854775807u }}", expr.Scope{}); got != int64(math.MaxInt64) {
+		t.Errorf("largest whole number: got %v", got)
+	}
+	e, err := expr.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := e.Eval("{{ 9223372036854775808u }}", expr.Scope{}); err == nil {
+		t.Errorf("want an error rather than a wrapped negative number, got %v", got)
 	}
 }

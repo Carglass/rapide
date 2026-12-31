@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -93,7 +94,7 @@ func handleInvoke(id int64, raw json.RawMessage) {
 		return
 	}
 
-	req, err := http.NewRequest(http.MethodGet, sutURL+"/orders/"+orderID+"/receipt", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, sutURL+"/orders/"+orderID+"/receipt", http.NoBody)
 	if err != nil {
 		replyErr(id, -32000, err.Error())
 		return
@@ -161,11 +162,15 @@ func handleInvoke(id int64, raw json.RawMessage) {
 }
 
 func reply(id int64, result any) {
-	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
-	fmt.Println(string(b))
+	send(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 }
 
 func replyErr(id int64, code int, msg string) {
-	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg}})
-	fmt.Println(string(b))
+	send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg}})
+}
+
+func send(msg map[string]any) {
+	if err := json.NewEncoder(os.Stdout).Encode(msg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
 }
