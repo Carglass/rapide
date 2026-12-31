@@ -4,6 +4,8 @@ rapide is a malleable black-box verifier in Go: Gherkin scenarios, a YAML system
 
 ## Verify
 
+Use [mise](mise.toml) for the pinned toolchain: Go, gopls and golangci-lint. In a fresh checkout run `mise trust && mise install`. Prefix the commands below with `mise exec --` if mise is inactive; do not use globally installed versions.
+
 `make verify` checks formatting, runs `go vet`, the unit tests and the end-to-end tests. Run it before you call a change done.
 
 The end-to-end tests in [e2e/](e2e/e2e_test.go) build rapide and run it against [fakesut](fakesut/main.go), a small service in this repository, with and without bug switches — plus tests for project capabilities, recording proxies, vacuity rejection, forbidden verdict keys, non-HTTP suites, and `rapide prove`. They compare rapide's terminal output with golden files in `e2e/testdata/`. When you change the output on purpose, run `make golden` and read the diff of the golden files: it is exactly what users and agents will see.
