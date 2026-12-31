@@ -2,9 +2,71 @@
 
 # rapide
 
-rapide is a **malleable black-box verifier**. Projects and AI agents shape how it acts and observes — in any language, using the project's own SDKs and tools — while the `rapide` Go kernel owns process lifecycles, expectations, retries, quiet windows, vacuity checks, provenance, and uniform failure evidence.
+rapide is a **malleable black-box verifier** with **two goals on one stone kernel**:
 
-> **The world is clay. The judge is stone.** Capabilities return structured observations, never `passed` verdicts.
+1. **Verify a change** — during a coding session, an AI agent keeps the system running in a live session, drives one-off actions or steps, observes before asserting, inspects logs and proxies, restarts the SUT after editing code, and promotes worth-keeping checks into scenarios.
+2. **Guard against regressions** — a committed list of Gherkin scenarios confirms, in a session or in CI, that the service still behaves as expected, with vacuity checks, verifier provenance, and fault-sensitivity proofs.
+
+> **The world is clay. The judge is stone.** Projects and agents shape how rapide acts and observes in `.rapide/` (in any language, using the project's own SDKs). The `rapide` Go kernel owns process lifecycles, recording proxies, expectations, retries, quiet windows, vacuity checks, provenance, and uniform failure evidence. Capabilities return structured observations, never `passed` verdicts.
+
+| | Verify a change | Guard against regressions |
+|---|---|---|
+| **Question** | Did my change do what I meant? | Does everything we promised still work? |
+| **What to check** | Found by looking | Decided in advance, reviewed |
+| **SUT lifetime** | Stays up across actions; restarts on code edits | Fresh for the run, always torn down |
+| **Needs most** | Fast feedback, one-off actions, rich observations | Repeatability, stable checks, a clear exit code |
+| **Main risk** | Convincing yourself without having checked | Checks go stale, flaky, or are weakened to pass |
+| **What remains** | Evidence on `timeline.jsonl` (or a promoted scenario) | Committed `.feature` scenarios and step definitions |
+
+**What a verdict means is the same in both.** Observing without `--expect` is legitimate while exploring and is always reported as `OBSERVED`. Only an evaluated expectation is `VERIFIED`. In a scenario, checking nothing fails as `vacuous`.
+
+---
+
+## Goal 1: Verify a change (live session)
+
+Drop into a repository with `.rapide/rapide.yaml` (try it in [fakesut](fakesut)), orient in one command, start a live session, and drive actions directly — no throwaway `.feature` files or `curl` scripts needed:
+
+```sh
+rapide status                                           # orient in one call: services, proxies, caps, scenarios
+rapide up                                               # start participants, proxies, and capabilities
+
+# Observe first (no --expect -> reported as OBSERVED, saves variable for follow-ups)
+rapide do http.request method=POST path=/orders \
+  bearer='{{ vars.token }}' \
+  json='{"customer":"Ada","sku":"book","qty":2}' \
+  --save 'order={{ response.body }}'
+
+# Verify through the kernel (same expect/within/for loop -> VERIFIED or FAIL)
+rapide do http.request path='/orders/{{ order.id }}' \
+  bearer='{{ vars.token }}' \
+  --expect '{"status":200,"body":{"status":"confirmed"}}' \
+  --within 3s
+
+# Call a project capability or recording proxy directly
+rapide do receipt.inspect order_id='{{ order.id }}' token='{{ vars.token }}' \
+  --expect '{"version":"v1","total":2400,"signature_valid":true}'
+rapide do proxy.calls proxy=webhook method=POST path=/events --expect '{"count":1}' --within 3s
+
+# Or reuse existing project step definitions in the same live session
+rapide step 'Given I am signed in'
+rapide step 'When "Ada" orders 1 "pen"'
+
+# Promote verified checks into a regression scenario
+rapide promote --name "Ada places an order and verifies its receipt"
+
+# Edit code, restart just the SUT (starts a fresh segment; services & proxies stay warm), inspect logs
+rapide restart
+rapide logs
+
+# Tear down cleanly
+rapide down
+```
+
+Projects with zero participants and zero proxies (e.g. CLI, lint, or build capabilities) can run `rapide do <action> ...` directly without `rapide up`.
+
+---
+
+## Goal 2: Guard against regressions (committed scenarios)
 
 ```gherkin
 Feature: Orders
@@ -53,7 +115,7 @@ steps:
           expect: { order_id: "{{ orders[customer].id }}", total: "{{ total }}", signature_valid: true }
 ```
 
-When a scenario fails — whether in HTTP, a recording proxy, or a custom capability — the output gives everything needed to fix it without rerunning:
+When a check fails — in a live session or a committed scenario, in HTTP, a recording proxy, or a custom capability — the output gives everything needed to fix it without rerunning:
 
 ```text
 FAIL  Malleable capabilities and recording proxies › A signed binary order receipt is decoded and verified
@@ -80,36 +142,31 @@ rerun     rapide run --seed 1 .rapide/features/malleable.feature:6
 go install github.com/Carglass/rapide/cmd/rapide@latest
 ```
 
-## Use
+## Commands
 
-```sh
-rapide schema                                   # self-contained config & capability protocol spec (--json)
-rapide actions                                  # list core, bundled, and project capability actions (--json)
-rapide check                                    # validate config, capability manifests, and resolve every step
-rapide run                                      # run all scenarios under .rapide/features
-rapide run .rapide/features/orders.feature:10   # run the scenario on that line
-rapide run --tags "@smoke and not @wip"
-rapide prove                                    # prove observation sensitivity and declared faults
-rapide steps                                    # list the step vocabulary with file:line sources
-```
+Run `rapide --help` for flags. Commands split cleanly by role:
 
-rapide looks for `.rapide/rapide.yaml` from the current directory upwards. Each run writes `report.json` (with SHA-256 verifier provenance, assertion counts, surface coverage, and evidence gaps), `junit.xml`, participant/capability logs, raw artifacts, and per-scenario `timeline.jsonl` under `.rapide/out/<run-id>/`, with `.rapide/out/latest` pointing to the last run.
+- **Discover:** `rapide status`, `rapide actions`, `rapide steps`, `rapide schema`
+- **Verify a change:** `rapide up`, `rapide do`, `rapide step`, `rapide logs`, `rapide restart`, `rapide reset`, `rapide promote`, `rapide down`
+- **Guard against regressions:** `rapide check`, `rapide run`, `rapide prove`
 
-Exit codes: `0` passed, `1` scenario failed or proof escaped, `2` configuration/manifest error or undefined step, `3` participant/SUT failed to start, `130` interrupted.
+rapide looks for `.rapide/rapide.yaml` from the current directory upwards. Regression runs write `report.json` (with SHA-256 verifier provenance, assertion counts, surface coverage, and evidence gaps), `junit.xml`, logs, artifacts, and per-scenario `timeline.jsonl` under `.rapide/out/<run-id>/` (with `.rapide/out/latest`). Live sessions write their state and `timeline.jsonl` under `.rapide/out/` as well, completely isolated from `rapide run`.
+
+Exit codes: `0` passed/ok, `1` verification failed or proof escaped, `2` configuration/usage/undefined step error, `3` participant/SUT failed to start or crashed, `130` interrupted.
 
 ## Key concepts
 
-- **Managed `participants` & `sut`**: supervise zero, one, or many long-lived processes with `inherit_env`, `workdir: fresh`, port allocation, readiness probes (`path`, `tcp`, `command`, `none`), log capture, and guaranteed process-group teardown. Zero participants works cleanly for CLI, lint, build, or test suites.
-- **Recording `proxies`**: thin kernel-owned HTTP reverse proxies that sit in front of project mocks, redact credentials, record every call onto `timeline.jsonl`, and expose `proxy.calls` (with `trace: true` scenario attribution).
+- **Managed `participants` & `sut`**: supervise zero, one, or many long-lived processes with `inherit_env`, `workdir: fresh`, port allocation, readiness probes (`path`, `tcp`, `command`, `none`), log capture, and guaranteed process-group teardown.
+- **Recording `proxies`**: thin kernel-owned HTTP reverse proxies that sit in front of project mocks, redact credentials, record every call onto `timeline.jsonl`, and expose `proxy.calls` (with `trace: true` attribution).
 - **Project `capabilities`**: executables in any language speaking NDJSON JSON-RPC 2.0 over stdin/stdout (`manifest`, `invoke`, `reset`, `shutdown`). Static manifests let `rapide check` validate parameters up front; the kernel rejects any verdict keys (`passed`, `ok`, etc.).
 - **Universal modifiers**: every observing action and capability automatically gets kernel-owned `expect:` (CEL + JSON subset matchers), `within:` (retry-until-match), `for:` (quiet window), and `save:`.
 - **Hard-line trust**: vacuous `Then` steps and assertion-less scenarios fail automatically; `rapide prove` perturbs recorded observations and runs declared `faults:` to confirm every check can fail.
 
-See [docs/design.md](docs/design.md) for the full architecture and [fakesut/.rapide](fakesut/.rapide) for a complete working example.
+See [fakesut/.rapide](fakesut/.rapide) for a complete working example.
 
 ## Developing rapide
 
-See [AGENTS.md](AGENTS.md). In short: `mise install`, then `make verify`.
+See [AGENTS.md](AGENTS.md). Once per checkout: `mise trust && mise install`, then `make verify`.
 
 ## License
 

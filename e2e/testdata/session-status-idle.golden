@@ -1,0 +1,15 @@
+rapide <version> · .rapide/rapide.yaml
+session   not running
+services  webhook_sink (service, ready: http /health (200)); sut (sut, ready: http /health (200))
+proxies   webhook
+caps      receipt (run `rapide actions` for schemas)
+vars      token
+suite     12 scenarios in 4 feature files · 14 project steps (6 built-in) · 7 faults (wrong-status, wrong-total, never-confirm, cancel-twice, skip-auth, bad-receipt, skip-webhook)
+steps     given I am signed in · when {string} orders {int} {string} · given {string} has ordered {int} {string}
+
+verify a change:
+  rapide up                       start participants, proxies, and capabilities
+  rapide do <action> [k=v...]     observe or verify with --expect
+guard regressions:
+  rapide run                      execute all 12 scenarios
+  rapide check | rapide prove | rapide actions | rapide steps

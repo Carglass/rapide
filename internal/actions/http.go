@@ -79,7 +79,12 @@ func httpSpecs() []*Spec {
 				{Name: "body", Type: "any", Description: "Expected JSON subset or text matcher"},
 				{Name: "text", Type: "string", Description: "Expected raw response text or matcher"},
 			},
-			Validate: func(p map[string]any) error { return validateHTTPExpect(p) },
+			Validate: func(p map[string]any) error {
+				if len(p) == 0 {
+					return errors.New("requires at least one of status, headers, body, or text")
+				}
+				return validateHTTPExpect(p)
+			},
 			Run: func(_ context.Context, sc Scenario, p map[string]any) error {
 				obs, ev := sc.ObservationByAlias("response")
 				if obs == nil {
@@ -90,6 +95,9 @@ func httpSpecs() []*Spec {
 					return err
 				}
 				expected = normalizeHTTPExpect(expected)
+				if err := validateHTTPExpect(expected); err != nil {
+					return fmt.Errorf("expect.response: %w", err)
+				}
 				sc.RecordAssertion(AssertionRecord{
 					Action:          "expect.response",
 					Expected:        expected,
@@ -120,9 +128,14 @@ func validateHTTPExpect(raw any) error {
 	if !ok {
 		return errors.New("expected a map with status, headers, body and/or text")
 	}
-	for k := range m {
+	for k, v := range m {
 		if !contains([]string{"status", "headers", "body", "text"}, k) {
 			return fmt.Errorf("unknown key %q (expected status, headers, body or text)", k)
+		}
+		if k == "body" || k == "headers" {
+			if sub, isMap := v.(map[string]any); isMap && len(sub) == 0 {
+				return fmt.Errorf("%s: empty map {} matches everything; specify at least one field to check", k)
+			}
 		}
 	}
 	return nil
@@ -466,13 +479,7 @@ type deadlineError string
 func (e deadlineError) Error() string { return string(e) }
 func (e deadlineError) Unwrap() error { return context.DeadlineExceeded }
 
-func isSensitiveHTTPHeader(lowerName string) bool {
-	switch lowerName {
-	case "authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "api-key":
-		return true
-	}
-	return false
-}
+func isSensitiveHTTPHeader(lowerName string) bool { return IsSensitiveHeader(lowerName) }
 
 // makeHTTPSanitizer returns a composable, idempotent mismatch sanitizer that
 // redacts sensitive header leaf paths ($.headers.<name>) and any raw sensitive

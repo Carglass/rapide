@@ -27,9 +27,19 @@ func printSchema(args []string, stdout, stderr io.Writer) int {
 		doc := map[string]any{
 			"config_version":              0,
 			"capability_protocol_version": capability.ProtocolVersion,
-			"config_keys":                 []string{"version", "sut", "participants", "proxies", "capabilities", "faults", "vars", "types", "steps"},
-			"universal_modifiers":         actions.UniversalModifiers(),
-			"builtin_actions":             reg.Specs(),
+			"goals": map[string]any{
+				"verify_change": map[string]any{
+					"summary":  "Keep the system up in a live session, drive one-off actions or steps, observe before asserting, and promote verified flows into scenarios.",
+					"commands": []string{"status", "up", "do", "step", "logs", "restart", "reset", "promote", "down"},
+				},
+				"guard_regressions": map[string]any{
+					"summary":  "Run committed Gherkin scenarios locally or in CI with vacuity enforcement, provenance hashing, and fault-sensitivity proofs.",
+					"commands": []string{"run", "check", "prove"},
+				},
+			},
+			"config_keys":         []string{"version", "sut", "participants", "proxies", "capabilities", "faults", "vars", "types", "steps"},
+			"universal_modifiers": actions.UniversalModifiers(),
+			"builtin_actions":     reg.Specs(),
 			"matchers": []string{
 				"any()", "absent()", "uuid()", "regex(pattern)",
 				"gt(n)", "gte(n)", "lt(n)", "lte(n)", "len(n)", "check(predicate_on__)",
@@ -48,6 +58,7 @@ func printSchema(args []string, stdout, stderr io.Writer) int {
 				"invoke_envelope":      []string{"observation", "events", "artifacts", "evidence", "gaps", "coverage"},
 				"forbidden_keys":       []string{"passed", "pass", "ok", "failed", "verdict", "success"},
 				"hard_line_rule":       "Capabilities return observations, never verdicts. Kernel evaluates expect:/within:/for:.",
+				"verdict_rule":         "In live sessions, observing without --expect is reported as OBSERVED; only evaluated expectations are VERIFIED. In scenarios, 0 assertions fails as vacuous.",
 				"vacuity_rule":         "Every Then step (and And/But under Then) and every scenario must evaluate at least one expectation.",
 				"provenance_field":     "report.json records verifier_hash over config, steps, features, and capability manifests/scripts.",
 			},
@@ -67,20 +78,38 @@ func printSchema(args []string, stdout, stderr io.Writer) int {
 
 const schemaMarkdown = `# rapide schema — malleable black-box verifier
 
-## Architecture contract
-- **Clay (.rapide/):** Gherkin scenarios, YAML step vocabulary, managed participants,
-  and project-local stdio JSON-RPC capabilities in any language.
-- **Stone (kernel):** Lifecycle & process-group cleanup, CEL & subset matching,
-  universal expect/within/for/save, vacuity detection, recording proxies,
-  timeline & evidence bus, provenance hashing, and rapide prove.
-- **Hard line:** Capabilities return observations, NEVER pass/fail verdicts.
-  Every Then step (and every scenario) must evaluate at least one expectation.
+## Two goals, one stone kernel
+- **Verify a change (live session):** Keep participants, proxies, and capabilities running across actions.
+  Start with ` + "`rapide status`" + ` to orient, then ` + "`rapide up`" + `, ` + "`rapide do`" + ` / ` + "`rapide step`" + `, ` + "`rapide logs`" + `, ` + "`rapide restart`" + `, ` + "`rapide reset`" + `, ` + "`rapide promote`" + `, ` + "`rapide down`" + `.
+  Observing without ` + "`--expect`" + ` is reported as ` + "`OBSERVED`" + `; only an evaluated expectation is ` + "`VERIFIED`" + `.
+- **Guard against regressions (committed scenarios):** Run Gherkin suites with ` + "`rapide run`" + `, ` + "`rapide check`" + `, ` + "`rapide prove`" + `.
+  Every ` + "`Then`" + ` step and every scenario must evaluate at least one expectation (vacuity fails).
+- **Clay vs. Stone:** ` + "`.rapide/`" + ` (scenarios, steps, participants, stdio capabilities) is clay; the Go kernel is stone.
+  Capabilities return observations, NEVER pass/fail verdicts.
+
+## Quick start for coding agents (verifying a change)
+  rapide status                                           # instant overview: services, proxies, caps, scenarios, live session
+  rapide actions                                          # list every action and its typed parameters
+  rapide up                                               # start participants, proxies, and capabilities in a live session
+  rapide do http.request method=POST path=/orders \
+    bearer='{{ vars.token }}' json='{"customer":"Ada","sku":"book","qty":2}' \
+    --save 'order={{ response.body }}'                    # OBSERVED (no --expect)
+  rapide do http.request path='/orders/{{ order.id }}' \
+    bearer='{{ vars.token }}' \
+    --expect '{"status":200,"body":{"status":"confirmed"}}' \
+    --within 3s                                           # VERIFIED (kernel polls until match)
+  rapide step 'Given I am signed in'                      # reuse existing project step definitions in the live session
+  rapide promote --name "My verified behaviour"           # export verified session steps as a Gherkin scenario
+  rapide restart                                          # rebuild/restart SUT after editing code (starts a fresh segment)
+  rapide logs                                             # view SUT / participant / capability logs
+  rapide down                                             # stop the live session and tear down its process tree
 
 ## Layout (.rapide/)
   .rapide/rapide.yaml        system description (participants, proxies, capabilities, faults, steps)
   .rapide/steps/*.yaml       optional step definitions split by domain
   .rapide/features/*.feature Gherkin scenarios
   .rapide/out/latest/        report.json, junit.xml, participant logs, scenarios/*/timeline.jsonl
+  .rapide/out/session.json   active live session metadata (gitignored automatically)
 
 ## rapide.yaml top-level keys (version: 0)
   version: 0
@@ -205,7 +234,7 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
   3. method: "reset", params: { "scenario": {...} }   // sent before each scenario for lifecycle: "run"
   4. method: "shutdown", params: {}                    // best-effort before closing stdin
 
-## Minimal Node/TypeScript capability skeleton (~25 lines, zero dependencies)
+## Minimal Node/TypeScript capability skeleton (~20 lines, zero dependencies)
   import * as readline from "node:readline";
   const rl = readline.createInterface({ input: process.stdin });
   rl.on("line", async (line) => {
@@ -218,9 +247,7 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
         actions: [{ name: "demo.ping", params: { msg: { type: "string", required: true } }, returns: "{ echo: string }" }],
       });
     }
-    if (req.method === "invoke") {
-      return reply({ observation: { echo: req.params.params.msg }, evidence: { action: req.params.action } });
-    }
+    if (req.method === "invoke") return reply({ observation: { echo: req.params.params.msg } });
     if (req.method === "shutdown") { reply({}); process.exit(0); }
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "method not found" } }) + "\n");
   });

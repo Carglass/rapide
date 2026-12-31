@@ -147,8 +147,8 @@ linters:
         text: exec\.Command must
       # Ratchet: old debt with its exact size. Growing a function fails, and so
       # does improving it without lowering its entry. Never raise or add one.
-      - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 60 of func `\(\*Registry\)\.ValidateAction`' }
-      - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 173 of func `runObserve`' }
+      - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 38 of func `\(\*Registry\)\.ValidateAction`' }
+      - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 169 of func `runObserve`' }
       - { path: ^internal/actions/actions_test\.go$, linters: [testpackage] }
       - { path: ^internal/actions/http\.go$, linters: [gocognit], text: 'complexity 61 of func `buildHTTPRequest`' }
       - { path: ^internal/actions/http\.go$, linters: [gocognit], text: 'complexity 66 of func `makeHTTPSanitizer`' }
@@ -173,7 +173,7 @@ linters:
       - { path: ^internal/runner/prove_test\.go$, linters: [testpackage] }
       - { path: ^internal/runner/prove_test\.go$, linters: [gocognit], text: 'complexity 41 of func `TestProveSelfReferentialCaptureAcrossAliasesAndExpectValue`' }
       - { path: ^internal/runner/runner\.go$, linters: [gocognit], text: 'complexity 43 of func `runWithReport`' }
-      - { path: ^internal/runner/runner\.go$, linters: [gocognit], text: 'complexity 57 of func `\(\*run\)\.startParticipant`' }
+      - { path: ^internal/runner/runner\.go$, linters: [gocognit], text: 'complexity 55 of func `\(\*run\)\.startParticipant`' }
       - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 41 of func `\(\*run\)\.execute`' }
       - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 34 of func `\(\*scenario\)\.RecordAssertion`' }
       - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 100 of func `\(\*scenario\)\.buildExpectValueCheck`' }

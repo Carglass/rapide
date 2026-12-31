@@ -106,7 +106,7 @@ func Start(spec Spec) (*Process, error) {
 	if name == "" {
 		name = "sut"
 	}
-	logFile, err := os.Create(spec.LogPath)
+	logFile, err := os.OpenFile(spec.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -162,6 +162,9 @@ func (p *Process) read(r io.ReadCloser) {
 		line := sc.Text()
 		p.mu.Lock()
 		p.lines = append(p.lines, line)
+		if len(p.lines) > 2000 {
+			p.lines = p.lines[len(p.lines)-2000:]
+		}
 		hook := p.onLine
 		fmt.Fprintln(p.logFile, line)
 		p.mu.Unlock()

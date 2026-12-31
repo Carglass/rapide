@@ -1,27 +1,28 @@
 # AGENTS.md
 
-rapide is a malleable black-box verifier in Go: Gherkin scenarios, a YAML system description, project-local stdio capabilities, and uniform evidence of each run. Its main users are AI agents verifying their own work, so its kernel is self-legible (`rapide schema`, `rapide actions`), hard-line on verdicts, and precise about what failed and where. [docs/design.md](docs/design.md) holds the architecture and design decisions.
+## Goals
 
-## Verify
+rapide is a malleable black-box verifier in Go built for two goals on one kernel:
 
-`make verify` is the one command that proves a change. It runs every check with the versions pinned in [mise.toml](mise.toml); `make fix` applies the automatic fixes. Run `mise trust && mise install` once per checkout.
+1. **Verify a change.** Let a coding agent run the system in a live session, drive one-off actions or steps, observe before asserting, inspect logs/proxies/timelines, and promote worth-keeping checks into scenarios. Shift left: an agent dropped into a repo must immediately see what it can run and get fast, reliable answers without bypassing rapide.
+2. **Guard against regressions.** Run committed Gherkin scenarios locally or in CI with repeatable isolation, vacuity enforcement, provenance hashing, and fault-sensitivity proofs.
 
-The end-to-end tests in [e2e/](e2e/e2e_test.go) run rapide against [fakesut](fakesut/main.go) and compare the terminal output with golden files. After changing the output on purpose, run `make golden` and read the diff: it is exactly what users and agents will see.
+Never make one goal pay for the other; when they pull apart, separate entry points, never the kernel.
 
-For code navigation use gopls, from an editor or the shell: `mise exec -- gopls references file.go:line:column`, and likewise `definition`, `implementation` and `rename -w`. `go doc ./internal/<package>` says what a package is for.
+## Non-goals
 
-## When a check fails
+- **No verdicts from clay.** Capabilities act and observe; they never return pass/fail verdicts. Bundled actions use the exact same observation contract as project capabilities.
+- **No silent weakening of green.** Observing without an expectation is reported as `OBSERVED`, never `VERIFIED`; in scenarios, checking nothing fails as vacuous.
+- **No closed protocol-by-protocol DSL.** Extend via standard formats (Gherkin, Cucumber Expressions, CEL, YAML, JSON-RPC 2.0, JUnit) and project capabilities.
+- **No unforced dependencies or slow startup.** rapide ships as one fast static Go binary.
 
-Fix the cause. The checks are the rules of this repository, and [.golangci.yml](.golangci.yml) explains each one that is turned off.
+## Quality (potato pyramid)
 
-- When a mistake can happen twice, make it impossible with a type. Failing that, add a lint rule whose message names the fix, or a test. Add a line here only when no check can catch it, and drop the line once one can.
-- The ratchet in `.golangci.yml` lists old debt with its exact size. Lower or drop an entry when you improve the code; never raise or add one.
+Enforce rules at the strongest layer possible, from bottom to top:
 
-## Judgment
+1. **Types** — make invalid states unrepresentable.
+2. **Static checks** — encode rules as linters or import guards in [.golangci.yml](.golangci.yml) with messages that name the fix. Lower or drop ratchet entries when improving debt; never raise or add one.
+3. **Tests** — prove every kernel behaviour against [fakesut](fakesut/main.go) with a failure case (bug switch or e2e test) and golden output (`make golden`).
+4. **Prose** — add a line here only when no check above can catch it, and delete the line once one can.
 
-- **The world is clay; the judge is stone.** Capabilities act and observe, never return verdicts. First-party bundled capabilities use exactly the same observation contract as project capabilities.
-- **Every kernel behaviour is proven against fakesut.** Give it a scenario and a bug switch, or an e2e test, that makes it fail, with a golden of the failure. A check that cannot fail proves nothing.
-- **Use formats agents already know.** Gherkin, Cucumber Expressions, CEL, YAML, JSON-RPC 2.0, JUnit. Keep `rapide schema` and `rapide actions` accurate and self-contained.
-- **Failures must be actionable without rerunning.** Say what was expected, what happened, where it is defined (file:line), any evidence, and where the timeline is. Validate everything before running anything, and report every problem at once.
-- **Keep the output stable.** Terminal output and `report.json` are interfaces. Change them deliberately, together with the goldens and the design doc.
-- **No new dependency without a reason.** rapide ships as one static binary and must start fast.
+Run `make verify` (`make fix` for autofixes). Fix causes, never suppress checks.

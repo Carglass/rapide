@@ -183,6 +183,17 @@ func UniversalModifiers() []ParamSpec {
 	}
 }
 
+// IsSensitiveHeader reports whether an HTTP header name carries credentials
+// or session secrets that must be redacted in evidence, logs, and promotions.
+func IsSensitiveHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key", "x-auth-token", "x-access-token":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsUniversalModifier reports whether name is reserved for kernel modifiers.
 func IsUniversalModifier(name string) bool {
 	switch name {
@@ -300,37 +311,54 @@ func (r *Registry) ValidateAction(a *config.Action) error {
 		}
 	}
 	if spec.Observes {
-		if _, hasWithin := params["within"]; hasWithin {
-			if _, hasExpect := params["expect"]; !hasExpect {
-				return fmt.Errorf("%s: within repeats the observation until expect passes, so it needs expect", a.Name)
-			}
-		}
-		if _, hasFor := params["for"]; hasFor {
-			if _, hasExpect := params["expect"]; !hasExpect {
-				return fmt.Errorf("%s: for holds a quiet window until expect stays passing, so it needs expect", a.Name)
-			}
-		}
-		if err := literalDuration("within", params["within"]); err != nil {
-			return fmt.Errorf("%s: %w", a.Name, err)
-		}
-		if err := literalDuration("for", params["for"]); err != nil {
-			return fmt.Errorf("%s: %w", a.Name, err)
-		}
-		if spec.ValidateExpect != nil {
-			if err := spec.ValidateExpect(params["expect"]); err != nil {
-				return fmt.Errorf("%s: expect: %w", a.Name, err)
-			}
-		}
-		if s, ok := params["save"]; ok {
-			if _, ok := s.(map[string]any); !ok {
-				return fmt.Errorf("%s: save maps variable names to values, e.g. save: { item: \"{{ observation }}\" }", a.Name)
-			}
+		if err := validateObserveModifiers(a.Name, spec, params); err != nil {
+			return err
 		}
 	}
 	if spec.Validate != nil {
 		if err := spec.Validate(params); err != nil {
 			return fmt.Errorf("%s: %w", a.Name, err)
 		}
+	}
+	return nil
+}
+
+func validateObserveModifiers(name string, spec *Spec, params map[string]any) error {
+	if _, hasWithin := params["within"]; hasWithin {
+		if _, hasExpect := params["expect"]; !hasExpect {
+			return fmt.Errorf("%s: within repeats the observation until expect passes, so it needs expect", name)
+		}
+	}
+	if _, hasFor := params["for"]; hasFor {
+		if _, hasExpect := params["expect"]; !hasExpect {
+			return fmt.Errorf("%s: for holds a quiet window until expect stays passing, so it needs expect", name)
+		}
+	}
+	if err := literalDuration("within", params["within"]); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	if err := literalDuration("for", params["for"]); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	if err := validateNonEmptyExpect(params["expect"]); err != nil {
+		return fmt.Errorf("%s: expect: %w", name, err)
+	}
+	if spec.ValidateExpect != nil {
+		if err := spec.ValidateExpect(params["expect"]); err != nil {
+			return fmt.Errorf("%s: expect: %w", name, err)
+		}
+	}
+	if s, ok := params["save"]; ok {
+		if _, ok := s.(map[string]any); !ok {
+			return fmt.Errorf("%s: save maps variable names to values, e.g. save: { item: \"{{ observation }}\" }", name)
+		}
+	}
+	return nil
+}
+
+func validateNonEmptyExpect(raw any) error {
+	if m, ok := raw.(map[string]any); ok && len(m) == 0 {
+		return errors.New("empty map {} matches everything; specify at least one field to verify")
 	}
 	return nil
 }
@@ -487,13 +515,9 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 			}
 			sc.SetLastObservation(res.Observation, res.Evidence, res.Alias, sanitizer)
 			if hasExpect {
-				extra := obsScope(res.Observation, res.Alias)
-				expected, evalErr := sc.EvalWith(expectRaw, extra)
+				expected, evalErr := evalAndValidateExpect(sc, spec, expectRaw, res)
 				if evalErr != nil {
 					return evalErr
-				}
-				if spec.Normalize != nil {
-					expected = spec.Normalize(expected)
 				}
 				evaluatedExpected = expected
 				evaluated = true
@@ -701,6 +725,26 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 	}
 }
 
+func evalAndValidateExpect(sc Scenario, spec *Spec, expectRaw any, res *Result) (any, error) {
+	extra := obsScope(res.Observation, res.Alias)
+	expected, err := sc.EvalWith(expectRaw, extra)
+	if err != nil {
+		return nil, err
+	}
+	if spec.Normalize != nil {
+		expected = spec.Normalize(expected)
+	}
+	if err := validateNonEmptyExpect(expected); err != nil {
+		return nil, fmt.Errorf("%s: expect: %w", spec.Name, err)
+	}
+	if spec.ValidateExpect != nil {
+		if err := spec.ValidateExpect(expected); err != nil {
+			return nil, fmt.Errorf("%s: expect: %w", spec.Name, err)
+		}
+	}
+	return expected, nil
+}
+
 func recordEvents(sc Scenario, res *Result) {
 	if res == nil {
 		return
@@ -777,6 +821,9 @@ func coreSpecs() []*Spec {
 				{Name: "value", Type: "any", Required: true, Description: "Value or CEL expression to check"},
 				{Name: "matches", Type: "any", Required: true, Description: "Expected value, subset map, or CEL matcher"},
 			},
+			Validate: func(p map[string]any) error {
+				return validateNonEmptyExpect(p["matches"])
+			},
 			Run: func(_ context.Context, sc Scenario, p map[string]any) error {
 				actual, err := sc.Eval(p["value"])
 				if err != nil {
@@ -785,6 +832,9 @@ func coreSpecs() []*Spec {
 				expected, err := sc.Eval(p["matches"])
 				if err != nil {
 					return err
+				}
+				if err := validateNonEmptyExpect(expected); err != nil {
+					return fmt.Errorf("expect.value: matches: %w", err)
 				}
 				sc.RecordAssertion(AssertionRecord{
 					Action:    "expect.value",
@@ -807,6 +857,9 @@ func coreSpecs() []*Spec {
 			Params: []ParamSpec{
 				{Name: "matches", Type: "any", Required: true, Description: "Expected value, subset map, or CEL matcher"},
 			},
+			Validate: func(p map[string]any) error {
+				return validateNonEmptyExpect(p["matches"])
+			},
 			Run: func(_ context.Context, sc Scenario, p map[string]any) error {
 				obs, ev := sc.LastObservation()
 				if obs == nil {
@@ -815,6 +868,9 @@ func coreSpecs() []*Spec {
 				expected, err := sc.Eval(p["matches"])
 				if err != nil {
 					return err
+				}
+				if err := validateNonEmptyExpect(expected); err != nil {
+					return fmt.Errorf("expect.last: matches: %w", err)
 				}
 				sc.RecordAssertion(AssertionRecord{
 					Action:    "expect.last",

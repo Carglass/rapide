@@ -403,13 +403,7 @@ func flatten(h http.Header, redact bool) map[string]string {
 	return out
 }
 
-func isSensitiveHeader(lowerName string) bool {
-	switch lowerName {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key":
-		return true
-	}
-	return false
-}
+func isSensitiveHeader(lowerName string) bool { return actions.IsSensitiveHeader(lowerName) }
 
 func truncate(s string) string {
 	if len(s) <= bodyLimit {
