@@ -148,7 +148,7 @@ linters:
       # Ratchet: old debt with its exact size. Growing a function fails, and so
       # does improving it without lowering its entry. Never raise or add one.
       - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 38 of func `\(\*Registry\)\.ValidateAction`' }
-      - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 173 of func `runObserve`' }
+      - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 169 of func `runObserve`' }
       - { path: ^internal/actions/actions_test\.go$, linters: [testpackage] }
       - { path: ^internal/actions/http\.go$, linters: [gocognit], text: 'complexity 61 of func `buildHTTPRequest`' }
       - { path: ^internal/actions/http\.go$, linters: [gocognit], text: 'complexity 66 of func `makeHTTPSanitizer`' }

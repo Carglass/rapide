@@ -146,7 +146,7 @@ func buildProjectStatus(ctx context.Context, version string, t sessionTarget) *P
 	case probe.active:
 		ps.Session = probe.status
 	case probe.err != nil:
-		ps.Session = &SessionStatus{Running: probe.state != nil, Busy: true}
+		ps.Session = &SessionStatus{Running: probe.exitCode == ExitSUT && probe.state != nil, Busy: probe.exitCode == ExitSUT}
 		ps.SessionError = probe.err.Error()
 	default:
 		ps.Session = &SessionStatus{Running: false}

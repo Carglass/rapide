@@ -95,6 +95,9 @@ func httpSpecs() []*Spec {
 					return err
 				}
 				expected = normalizeHTTPExpect(expected)
+				if err := validateHTTPExpect(expected); err != nil {
+					return fmt.Errorf("expect.response: %w", err)
+				}
 				sc.RecordAssertion(AssertionRecord{
 					Action:          "expect.response",
 					Expected:        expected,

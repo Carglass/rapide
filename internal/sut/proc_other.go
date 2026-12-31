@@ -16,10 +16,9 @@ func SetDetached(*exec.Cmd) {}
 // ProcessAlive reports whether pid is positive on non-Unix platforms.
 func ProcessAlive(pid int) bool { return pid > 0 }
 
-// LockFile opens path on non-Unix platforms where flock is unavailable.
-func LockFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-}
+// LockFile is a no-op on non-Unix platforms without flock; returning nil
+// ensures no unlocked lock file is left on disk to confuse liveness checks.
+func LockFile(string) (*os.File, error) { return nil, nil }
 
 // IsFileLocked returns false on non-Unix platforms without flock.
 func IsFileLocked(string) bool { return false }

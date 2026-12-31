@@ -62,7 +62,7 @@ rapide logs
 rapide down
 ```
 
-Projects with zero participants (e.g. CLI, lint, or build capabilities) can run `rapide do <action> ...` directly without `rapide up`.
+Projects with zero participants and zero proxies (e.g. CLI, lint, or build capabilities) can run `rapide do <action> ...` directly without `rapide up`.
 
 ---
 

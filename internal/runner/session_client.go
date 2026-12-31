@@ -248,33 +248,16 @@ func waitForReadyFile(ctx context.Context, readyFile string, cmd *exec.Cmd, exit
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if data, err := os.ReadFile(readyFile); err == nil {
-			var r ReadyReport
-			if err := json.Unmarshal(data, &r); err == nil {
-				if r.Ready {
-					return &r, ExitPassed
-				}
-				code := r.ExitCode
-				if code == 0 {
-					code = ExitSUT
-				}
-				return &r, code
-			}
+		if r, code, ok := readReadyReport(readyFile); ok {
+			return r, code
 		}
 		select {
 		case <-ctx.Done():
-			sut.SignalGroup(cmd, false)
+			stopChildProcess(cmd, exited)
 			return nil, ExitInterrupted
 		case <-exited:
-			if data, err := os.ReadFile(readyFile); err == nil {
-				var r ReadyReport
-				if err := json.Unmarshal(data, &r); err == nil {
-					code := r.ExitCode
-					if code == 0 {
-						code = ExitSUT
-					}
-					return &r, code
-				}
+			if r, code, ok := readReadyReport(readyFile); ok {
+				return r, code
 			}
 			return nil, ExitSUT
 		case <-ticker.C:
@@ -282,7 +265,46 @@ func waitForReadyFile(ctx context.Context, readyFile string, cmd *exec.Cmd, exit
 	}
 }
 
+func readReadyReport(path string) (*ReadyReport, int, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, 0, false
+	}
+	var r ReadyReport
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, 0, false
+	}
+	if r.Ready {
+		return &r, ExitPassed, true
+	}
+	code := r.ExitCode
+	if code == 0 {
+		code = ExitSUT
+	}
+	return &r, code, true
+}
+
+func stopChildProcess(cmd *exec.Cmd, exited <-chan struct{}) {
+	sut.SignalGroup(cmd, false)
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		sut.SignalGroup(cmd, true)
+		<-exited
+	}
+}
+
 func renderAlreadyRunning(asJSON bool, out *report.Printer, st *SessionState, status *SessionStatus, reqSeed int64) int {
+	for _, p := range status.Participants {
+		if p.Role == "sut" && !p.Alive {
+			code := 0
+			if p.ExitCode != nil {
+				code = *p.ExitCode
+			}
+			msg := fmt.Sprintf("live session %s is running, but SUT %q exited with code %d (run `rapide restart` or `rapide up --replace`)", st.SessionID, p.Name, code)
+			return emitClientError(out.W, asJSON, "SUT EXITED", msg, ExitSUT)
+		}
+	}
 	if asJSON {
 		parts := make([]*report.Participant, 0, len(status.Participants))
 		for _, p := range status.Participants {
@@ -353,7 +375,7 @@ func Down(ctx context.Context, o DownOptions) int {
 	if probe.err != nil {
 		// Only force-stop an unresponsive daemon belonging to THIS project;
 		// never touch another project's session (ExitConfig) or on Ctrl-C.
-		if probe.exitCode == ExitSUT && probe.state != nil && sessionLockHeld(t.outBase, probe.state.PID) {
+		if probe.exitCode == ExitSUT && probe.state != nil && sessionLockMatches(t.outBase, probe.state.PID, probe.state.SessionID) {
 			if err := shutdownSession(ctx, probe.state, t.outBase); err != nil {
 				fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
 				return ExitFailed
@@ -393,11 +415,19 @@ func Do(ctx context.Context, o DoOptions) int {
 		if len(t.cfg.Participants) == 0 && len(t.cfg.Proxies) == 0 {
 			return runOneShotAction(ctx, t, o)
 		}
-		names := make([]string, len(t.cfg.Participants))
-		for i, p := range t.cfg.Participants {
+		if len(t.cfg.Participants) > 0 {
+			names := make([]string, len(t.cfg.Participants))
+			for i, p := range t.cfg.Participants {
+				names[i] = p.Name
+			}
+			msg := fmt.Sprintf("no live session is running (project declares participants: %s)\nstart one with: rapide up", strings.Join(names, ", "))
+			return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", msg, ExitConfig)
+		}
+		names := make([]string, len(t.cfg.Proxies))
+		for i, p := range t.cfg.Proxies {
 			names[i] = p.Name
 		}
-		msg := fmt.Sprintf("no live session is running (project declares participants: %s)\nstart one with: rapide up", strings.Join(names, ", "))
+		msg := fmt.Sprintf("no live session is running (project declares proxies: %s)\nstart one with: rapide up", strings.Join(names, ", "))
 		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", msg, ExitConfig)
 	}
 
@@ -764,11 +794,23 @@ func probeSession(ctx context.Context, outBase, targetCfgAbs string) sessionProb
 	return sessionProbe{active: true, state: st, status: &status}
 }
 
-func sessionLockHeld(outBase string, pid int) bool {
+func sessionLockMatches(outBase string, pid int, sessionID string) bool {
 	if pid == os.Getpid() {
 		return true
 	}
-	return sut.IsFileLocked(filepath.Join(outBase, sessionLockFile))
+	lockPath := filepath.Join(outBase, sessionLockFile)
+	if !sut.IsFileLocked(lockPath) {
+		return false
+	}
+	data, err := os.ReadFile(lockPath)
+	if err != nil {
+		return false
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 2 {
+		return false
+	}
+	return lines[0] == strconv.Itoa(pid) && lines[1] == sessionID
 }
 
 func sessionDaemonAlive(outBase string, pid int) bool {
@@ -798,30 +840,29 @@ func shutdownSession(ctx context.Context, st *SessionState, outBase string) erro
 		}
 		return fmt.Errorf("in-process session %s did not finish shutdown", st.SessionID)
 	}
-	if waitDaemonExit(outBase, st.PID, 5*time.Second) {
+	// Give graceful teardown (parallel 5s participant grace + capability close) ample time.
+	if waitDaemonExit(outBase, st.PID, 10*time.Second) {
 		removeOwnedStateFile(outBase, st.SessionID)
 		return nil
 	}
-	// Never signal a PID unless it still holds our session.lock (guards against PID reuse).
-	if !sessionLockHeld(outBase, st.PID) {
+	// Never signal a PID unless it still holds our session.lock for this exact sessionID.
+	if !sessionLockMatches(outBase, st.PID, st.SessionID) {
 		removeOwnedStateFile(outBase, st.SessionID)
 		return nil
 	}
 	sut.SignalPID(st.PID, false)
-	if waitDaemonExit(outBase, st.PID, 3*time.Second) {
+	if waitDaemonExit(outBase, st.PID, 5*time.Second) {
 		removeOwnedStateFile(outBase, st.SessionID)
 		return nil
 	}
-	if !sessionLockHeld(outBase, st.PID) {
+	if !sessionLockMatches(outBase, st.PID, st.SessionID) {
 		removeOwnedStateFile(outBase, st.SessionID)
 		return nil
 	}
 	sut.SignalPID(st.PID, true)
-	if waitDaemonExit(outBase, st.PID, 2*time.Second) {
-		removeOwnedStateFile(outBase, st.SessionID)
-		return nil
-	}
-	return fmt.Errorf("live session %s (pid %d) did not exit after SIGKILL", st.SessionID, st.PID)
+	_ = waitDaemonExit(outBase, st.PID, 2*time.Second)
+	removeOwnedStateFile(outBase, st.SessionID)
+	return fmt.Errorf("live session %s (pid %d) did not stop cleanly and was force-killed; verify no participant processes remain", st.SessionID, st.PID)
 }
 
 func waitStateRemoved(outBase, sessionID string, timeout time.Duration) bool {

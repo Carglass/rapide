@@ -58,14 +58,15 @@ func LockFile(path string) (*os.File, error) {
 }
 
 // IsFileLocked reports whether another process currently holds an exclusive
-// advisory lock on path.
+// advisory lock on path. Uses LOCK_SH so concurrent probers do not contend
+// with each other on an unlocked file.
 func IsFileLocked(path string) bool {
-	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
 		return true
 	}
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)

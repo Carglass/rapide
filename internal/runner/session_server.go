@@ -123,12 +123,13 @@ type liveSession struct {
 	idleTimeout time.Duration
 	cancelRun   context.CancelFunc
 
-	execMu      sync.Mutex
-	sc          *scenario
-	resetSeq    int
-	artifactSeq int
-	lastClause  string
-	history     []HistoryEntry
+	execMu       sync.Mutex
+	sc           *scenario
+	resetSeq     int
+	artifactSeq  int
+	lastClause   string
+	capsPrepared bool
+	history      []HistoryEntry
 
 	// metaMu protects lightweight snapshots read by GET /status and GET /logs
 	// without blocking behind long-running /do, /step, or /restart calls.
@@ -198,8 +199,13 @@ func startLiveSession(ctx context.Context, o ServeOptions) (*liveSession, *Ready
 
 	lockFile, lockErr := sut.LockFile(filepath.Join(outBase, sessionLockFile))
 	if lockErr != nil {
-		e := &report.RunError{Kind: "participant", Message: "another live session already holds " + filepath.Join(outBase, sessionLockFile)}
-		return nil, &ReadyReport{Error: e, ExitCode: ExitSUT}, ExitSUT
+		e := &report.RunError{Kind: "config", Message: "another live session already holds " + filepath.Join(outBase, sessionLockFile)}
+		return nil, &ReadyReport{Error: e, ExitCode: ExitConfig}, ExitConfig
+	}
+	if lockFile != nil {
+		_ = lockFile.Truncate(0)
+		_, _ = fmt.Fprintf(lockFile, "%d\n%s\n", os.Getpid(), sessionID)
+		_ = lockFile.Sync()
 	}
 
 	startedAt := time.Now()
@@ -357,6 +363,7 @@ func (ls *liveSession) startEnvironment(ctx context.Context) (*report.RunError, 
 	if err := ls.r.caps.PrepareRun(ls.r.runDir, ls.r.base, nil, capLog); err != nil {
 		return &report.RunError{Kind: "capability", Message: err.Error()}, ExitSUT
 	}
+	ls.capsPrepared = true
 	return nil, ExitPassed
 }
 
@@ -536,7 +543,7 @@ func (ls *liveSession) watchShutdown(ctx context.Context, srv *http.Server) {
 		case <-ctx.Done():
 			ls.triggerShutdown()
 		case <-ticker.C:
-			if ls.idleTimeout > 0 {
+			if ls.idleTimeout > 0 && !ls.busy.Load() {
 				ls.actMu.Lock()
 				idle := time.Since(ls.lastActivity)
 				ls.actMu.Unlock()
@@ -685,6 +692,7 @@ func (ls *liveSession) handleDo(w http.ResponseWriter, r *http.Request) {
 	ls.busy.Store(true)
 	defer func() {
 		ls.syncMetadata()
+		ls.touch()
 		ls.busy.Store(false)
 		ls.execMu.Unlock()
 	}()
@@ -707,14 +715,17 @@ func (ls *liveSession) execAction(ctx context.Context, req DoRequest) ExecResult
 		params = map[string]any{}
 	}
 	act := &config.Action{Name: req.Action, Params: params, Source: "cli"}
+	spec, _ := ls.r.reg.Lookup(req.Action)
 	if err := ls.r.reg.ValidateAction(act); err != nil {
+		if spec != nil && spec.Observes {
+			ls.clearObservations()
+		}
 		res.Status = "error"
 		res.ExitCode = ExitConfig
 		res.Error = &report.StepError{Kind: "error", Message: err.Error(), Action: req.Action}
 		return res
 	}
 
-	spec, _ := ls.r.reg.Lookup(req.Action)
 	ls.sc.stepAssertions = 0
 	ls.sc.currentAction = act
 	ls.sc.step = expr.Scope{"docstring": nil, "table": nil}
@@ -736,6 +747,9 @@ func (ls *liveSession) execAction(ctx context.Context, req DoRequest) ExecResult
 	ls.sc.currentAction = nil
 
 	if ctx.Err() != nil {
+		if spec != nil && spec.Observes {
+			ls.clearObservations()
+		}
 		res.Status = "error"
 		res.ExitCode = ExitInterrupted
 		res.Error = &report.StepError{Kind: "error", Message: ctx.Err().Error(), Action: req.Action}
@@ -826,6 +840,7 @@ func (ls *liveSession) handleStep(w http.ResponseWriter, r *http.Request) {
 	ls.busy.Store(true)
 	defer func() {
 		ls.syncMetadata()
+		ls.touch()
 		ls.busy.Store(false)
 		ls.execMu.Unlock()
 	}()
@@ -878,8 +893,13 @@ func (ls *liveSession) execStep(ctx context.Context, req StepRequest) ExecResult
 	prevArt := len(ls.sc.res.Artifacts)
 	prevGap := len(ls.sc.res.Gaps)
 	prevProxy := ls.snapshotProxyCounts()
+	prevVars := deepCloneMap(ls.sc.vars)
 	deltaLogs := ls.beginSUTDelta()
-	ls.tl.add("step", map[string]any{"keyword": kw, "clause": effectiveClause, "text": text, "definition": m.Def.Source})
+	tlText := text
+	if _, _, redacted := parseSensitiveHeaderStep(kw + text); redacted {
+		tlText = "(redacted sensitive header step)"
+	}
+	ls.tl.add("step", map[string]any{"keyword": kw, "clause": effectiveClause, "text": tlText, "definition": m.Def.Source})
 
 	runErr := ls.sc.runStep(ctx, st, m.Args, m.Def, stepRes)
 
@@ -892,12 +912,15 @@ func (ls *liveSession) execStep(ctx context.Context, req StepRequest) ExecResult
 	res.Gaps = append([]string(nil), ls.sc.res.Gaps[prevGap:]...)
 
 	if ctx.Err() != nil {
+		ls.sc.vars = prevVars
+		ls.clearObservations()
 		res.Status = "error"
 		res.ExitCode = ExitInterrupted
 		res.Error = &report.StepError{Kind: "error", Message: ctx.Err().Error()}
 		return res
 	}
 	if exited, msg, logTail := ls.checkSUTExited(); exited {
+		ls.sc.vars = prevVars
 		ls.clearObservations()
 		res.Status = "sut_exited"
 		res.ExitCode = ExitSUT
@@ -906,9 +929,10 @@ func (ls *liveSession) execStep(ctx context.Context, req StepRequest) ExecResult
 		return res
 	}
 	if runErr != nil {
-		if ls.sc.obsSeq > prevObsSeq || res.Assertions == 0 {
-			ls.clearObservations()
-		}
+		// Roll back saved vars and observations from failed steps so follow-up
+		// checks and `promote` never depend on an unrecorded failing step.
+		ls.sc.vars = prevVars
+		ls.clearObservations()
 		res.Error = stepRes.Error
 		if res.Error != nil && (res.Error.Kind == "assertion" || res.Error.Kind == "vacuous") {
 			res.Status = "failed"
@@ -956,6 +980,7 @@ func (ls *liveSession) handleRestart(w http.ResponseWriter, r *http.Request) {
 	ls.busy.Store(true)
 	defer func() {
 		ls.syncMetadata()
+		ls.touch()
 		ls.busy.Store(false)
 		ls.execMu.Unlock()
 	}()
@@ -987,29 +1012,33 @@ func (ls *liveSession) restartParticipants(ctx context.Context, req RestartReque
 		}
 	}
 
-	// Start a fresh verification segment across restarts (resetting proxy calls,
-	// trace ID, saved vars, observations, and history) so checks and promote
-	// never mix behavior from the old binary with the new one.
+	// Record restart and stop old target(s) BEFORE resetting proxy recordings so
+	// late webhooks emitted during old-process teardown never bleed into the new segment.
 	ls.tl.add("restart", map[string]any{"name": req.Name, "all": req.All})
-	ls.resetSegmentState()
 
 	if req.All {
+		ls.r.stopAll() //nolint:contextcheck // Teardown must finish before resetting segment state.
+		ls.capsPrepared = false
+		ls.resetSegmentState()
 		return ls.restartAll(ctx)
 	}
 
+	prevPorts, prevURLs, prevDirs := ls.stopTargetsForRestart(targets)
+	ls.resetSegmentState()
+
 	var restarted []*report.Participant
 	serviceURLChanged := false
-	anyURLChanged := false
+	anyEnvChanged := !ls.capsPrepared
 	for _, spec := range targets {
-		rep, urlChanged, runErr, code := ls.restartOneParticipant(ctx, spec)
+		rep, urlChanged, dirChanged, runErr, code := ls.startRestartedParticipant(ctx, spec, prevPorts[spec.Name], prevURLs[spec.Name], prevDirs[spec.Name])
 		if runErr != nil {
 			return restarted, runErr, code
 		}
-		if urlChanged {
-			anyURLChanged = true
-			if spec.Role != "sut" {
-				serviceURLChanged = true
-			}
+		if urlChanged || dirChanged {
+			anyEnvChanged = true
+		}
+		if urlChanged && spec.Role != "sut" {
+			serviceURLChanged = true
 		}
 		restarted = append(restarted, rep)
 	}
@@ -1017,9 +1046,16 @@ func (ls *liveSession) restartParticipants(ctx context.Context, req RestartReque
 		if err := ls.refreshProxies(ctx); err != nil {
 			return restarted, &report.RunError{Kind: "participant", Message: err.Error()}, ExitSUT
 		}
-		anyURLChanged = true
+		anyEnvChanged = true
 	}
-	if anyURLChanged {
+	if serviceURLChanged {
+		deps, runErr, code := ls.restartDependentSUTs(ctx, prevPorts)
+		restarted = append(restarted, deps...)
+		if runErr != nil {
+			return restarted, runErr, code
+		}
+	}
+	if anyEnvChanged {
 		if err := ls.reloadRunCapabilities(ctx); err != nil {
 			return restarted, &report.RunError{Kind: "capability", Message: err.Error()}, ExitSUT
 		}
@@ -1027,6 +1063,40 @@ func (ls *liveSession) restartParticipants(ctx context.Context, req RestartReque
 		return restarted, &report.RunError{Kind: "capability", Message: err.Error()}, ExitSUT
 	}
 	return restarted, nil, ExitPassed
+}
+
+func (ls *liveSession) restartDependentSUTs(ctx context.Context, alreadyRestarted map[string]int) ([]*report.Participant, *report.RunError, int) {
+	var restarted []*report.Participant
+	for _, sutSpec := range ls.selectRestartTargets("") {
+		if alreadyRestarted[sutSpec.Name] != 0 {
+			continue
+		}
+		sp, su, sd := ls.stopTargetsForRestart([]*config.Participant{sutSpec})
+		rep, _, _, runErr, code := ls.startRestartedParticipant(ctx, sutSpec, sp[sutSpec.Name], su[sutSpec.Name], sd[sutSpec.Name])
+		if runErr != nil {
+			return restarted, runErr, code
+		}
+		restarted = append(restarted, rep)
+	}
+	return restarted, nil, ExitPassed
+}
+
+func (ls *liveSession) stopTargetsForRestart(targets []*config.Participant) (ports map[string]int, urls, dirs map[string]string) {
+	ports = map[string]int{}
+	urls = map[string]string{}
+	dirs = map[string]string{}
+	for _, spec := range targets {
+		if _, old := ls.findParticipantIndex(spec.Name); old != nil {
+			ports[spec.Name] = old.rep.Port
+			urls[spec.Name] = old.rep.URL
+			dirs[spec.Name] = old.rep.Dir
+			if old.proc != nil {
+				old.proc.Stop(5 * time.Second)
+			}
+			cleanupDir(old.freshDir)
+		}
+	}
+	return ports, urls, dirs
 }
 
 func (ls *liveSession) resetSegmentState() {
@@ -1041,7 +1111,6 @@ func (ls *liveSession) resetSegmentState() {
 }
 
 func (ls *liveSession) restartAll(ctx context.Context) ([]*report.Participant, *report.RunError, int) {
-	ls.r.stopAll() //nolint:contextcheck // Teardown must finish before restarting the environment.
 	ls.r.participants = nil
 	ls.r.sutPart = nil
 	ls.r.rep.Participants = nil
@@ -1059,18 +1128,8 @@ func (ls *liveSession) restartAll(ctx context.Context) ([]*report.Participant, *
 	return ls.r.rep.Participants, nil, ExitPassed
 }
 
-func (ls *liveSession) restartOneParticipant(ctx context.Context, spec *config.Participant) (*report.Participant, bool, *report.RunError, int) {
-	idx, old := ls.findParticipantIndex(spec.Name)
-	oldPort := 0
-	oldURL := ""
-	if old != nil {
-		oldPort = old.rep.Port
-		oldURL = old.rep.URL
-		if old.proc != nil {
-			old.proc.Stop(5 * time.Second)
-		}
-		cleanupDir(old.freshDir)
-	}
+func (ls *liveSession) startRestartedParticipant(ctx context.Context, spec *config.Participant, oldPort int, oldURL, oldDir string) (*report.Participant, bool, bool, *report.RunError, int) {
+	idx, _ := ls.findParticipantIndex(spec.Name)
 	rp, err := ls.startParticipantPreservePort(ctx, spec, oldPort)
 	if err != nil {
 		kind := "participant"
@@ -1089,9 +1148,9 @@ func (ls *liveSession) restartOneParticipant(ctx context.Context, spec *config.P
 			cleanupDir(rp.freshDir)
 		}
 		if ctx.Err() != nil {
-			return nil, false, e, ExitInterrupted
+			return nil, false, false, e, ExitInterrupted
 		}
-		return nil, false, e, ExitSUT
+		return nil, false, false, e, ExitSUT
 	}
 	if idx >= 0 {
 		ls.r.participants[idx] = rp
@@ -1106,7 +1165,7 @@ func (ls *liveSession) restartOneParticipant(ctx context.Context, spec *config.P
 	}
 	ls.attachParticipantLog(rp)
 	ls.updateReportParticipant(rp.rep)
-	return rp.rep, rp.rep.URL != oldURL, nil, ExitPassed
+	return rp.rep, rp.rep.URL != oldURL, rp.rep.Dir != oldDir, nil, ExitPassed
 }
 
 // startParticipantPreservePort reuses prevPort when it is immediately bindable
@@ -1143,6 +1202,7 @@ func (ls *liveSession) reloadRunCapabilities(ctx context.Context) error {
 	if err := ls.r.caps.PrepareRun(ls.r.runDir, ls.r.base, nil, capLog); err != nil {
 		return err
 	}
+	ls.capsPrepared = true
 	return ls.r.caps.BeforeScenario(ctx, ls.sc.info)
 }
 
@@ -1221,6 +1281,7 @@ func (ls *liveSession) handleReset(w http.ResponseWriter, r *http.Request) {
 	ls.busy.Store(true)
 	defer func() {
 		ls.syncMetadata()
+		ls.touch()
 		ls.busy.Store(false)
 		ls.execMu.Unlock()
 	}()
@@ -1622,6 +1683,12 @@ func redactValueForOutput(v any) any {
 					continue
 				}
 			}
+			if actions.IsSensitiveHeader(k) || isSensitiveParamKey(k) {
+				if s, isStr := val.(string); isStr {
+					out[k] = actions.Redact(s)
+					continue
+				}
+			}
 			out[k] = redactValueForOutput(val)
 		}
 		return out
@@ -1634,6 +1701,17 @@ func redactValueForOutput(v any) any {
 	default:
 		return v
 	}
+}
+
+func deepCloneMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = deepCloneValue(v)
+	}
+	return out
 }
 
 func redactHeaderMap(hm map[string]any) map[string]any {

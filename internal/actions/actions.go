@@ -515,13 +515,9 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 			}
 			sc.SetLastObservation(res.Observation, res.Evidence, res.Alias, sanitizer)
 			if hasExpect {
-				extra := obsScope(res.Observation, res.Alias)
-				expected, evalErr := sc.EvalWith(expectRaw, extra)
+				expected, evalErr := evalAndValidateExpect(sc, spec, expectRaw, res)
 				if evalErr != nil {
 					return evalErr
-				}
-				if spec.Normalize != nil {
-					expected = spec.Normalize(expected)
 				}
 				evaluatedExpected = expected
 				evaluated = true
@@ -729,6 +725,26 @@ func runObserve(ctx context.Context, sc Scenario, spec *Spec, source string, par
 	}
 }
 
+func evalAndValidateExpect(sc Scenario, spec *Spec, expectRaw any, res *Result) (any, error) {
+	extra := obsScope(res.Observation, res.Alias)
+	expected, err := sc.EvalWith(expectRaw, extra)
+	if err != nil {
+		return nil, err
+	}
+	if spec.Normalize != nil {
+		expected = spec.Normalize(expected)
+	}
+	if err := validateNonEmptyExpect(expected); err != nil {
+		return nil, fmt.Errorf("%s: expect: %w", spec.Name, err)
+	}
+	if spec.ValidateExpect != nil {
+		if err := spec.ValidateExpect(expected); err != nil {
+			return nil, fmt.Errorf("%s: expect: %w", spec.Name, err)
+		}
+	}
+	return expected, nil
+}
+
 func recordEvents(sc Scenario, res *Result) {
 	if res == nil {
 		return
@@ -817,6 +833,9 @@ func coreSpecs() []*Spec {
 				if err != nil {
 					return err
 				}
+				if err := validateNonEmptyExpect(expected); err != nil {
+					return fmt.Errorf("expect.value: matches: %w", err)
+				}
 				sc.RecordAssertion(AssertionRecord{
 					Action:    "expect.value",
 					Expected:  expected,
@@ -849,6 +868,9 @@ func coreSpecs() []*Spec {
 				expected, err := sc.Eval(p["matches"])
 				if err != nil {
 					return err
+				}
+				if err := validateNonEmptyExpect(expected); err != nil {
+					return fmt.Errorf("expect.last: matches: %w", err)
 				}
 				sc.RecordAssertion(AssertionRecord{
 					Action:    "expect.last",

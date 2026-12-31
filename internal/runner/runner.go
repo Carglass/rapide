@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tagexpressions "github.com/cucumber/tag-expressions/go/v11"
@@ -670,10 +671,14 @@ func (r *run) startProxies(ctx context.Context) error {
 
 func (r *run) stopAll() {
 	r.caps.Close()
-	for _, rp := range slices.Backward(r.participants) {
+	var wg sync.WaitGroup
+	for _, rp := range r.participants {
 		if rp.proc != nil {
-			rp.proc.Stop(5 * time.Second)
+			wg.Go(func() { rp.proc.Stop(5 * time.Second) })
 		}
+	}
+	wg.Wait()
+	for _, rp := range slices.Backward(r.participants) {
 		cleanupDir(rp.freshDir)
 	}
 	for _, v := range slices.Backward(r.proxyOrder) {

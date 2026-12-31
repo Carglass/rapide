@@ -80,9 +80,17 @@ func TestLiveSessionRaceAndSemantics(t *testing.T) {
 	t.Parallel()
 	slowStarted := make(chan struct{})
 	releaseSlow := make(chan struct{})
+	pollHit := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/poll":
+			select {
+			case pollHit <- struct{}{}:
+			default:
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/slow":
@@ -226,7 +234,7 @@ participants:
 	assertPromoteRedactsAndNoClobber(t, cfgPath, outDir, srv.URL)
 
 	// 7. Down cancels an active in-flight --within action cleanly instead of hanging.
-	assertDownCancelsInFlight(t, cfgPath, outDir, srv.URL)
+	assertDownCancelsInFlight(t, cfgPath, outDir, srv.URL, pollHit)
 }
 
 func assertPromoteRedactsAndNoClobber(t *testing.T, cfgPath, outDir, srvURL string) {
@@ -269,17 +277,18 @@ func assertPromoteRedactsAndNoClobber(t *testing.T, cfgPath, outDir, srvURL stri
 	}
 }
 
-func assertDownCancelsInFlight(t *testing.T, cfgPath, outDir, srvURL string) {
+func assertDownCancelsInFlight(t *testing.T, cfgPath, outDir, srvURL string, pollHit <-chan struct{}) {
 	t.Helper()
 	var blockedWG sync.WaitGroup
+	var pollCode int
 	blockedWG.Go(func() {
 		var b bytes.Buffer
-		_ = runner.Do(t.Context(), runner.DoOptions{
+		pollCode = runner.Do(t.Context(), runner.DoOptions{
 			ConfigPath: cfgPath, OutDir: outDir, Action: "http.request",
-			KVArgs: []string{"url=" + srvURL + "/health"}, ExpectRaw: `{"status":999}`, Within: "30s", Version: "test", Stdout: &b,
+			KVArgs: []string{"url=" + srvURL + "/poll"}, ExpectRaw: `{"status":999}`, Within: "30s", Version: "test", Stdout: &b,
 		})
 	})
-	time.Sleep(80 * time.Millisecond)
+	<-pollHit
 	downStart := time.Now()
 	var downOut bytes.Buffer
 	if code := runner.Down(t.Context(), runner.DownOptions{ConfigPath: cfgPath, OutDir: outDir, Stdout: &downOut}); code != 0 {
@@ -289,4 +298,7 @@ func assertDownCancelsInFlight(t *testing.T, cfgPath, outDir, srvURL string) {
 		t.Fatalf("down took %s (expected immediate cancellation of in-flight --within)", elapsed)
 	}
 	blockedWG.Wait()
+	if pollCode == 0 {
+		t.Fatalf("cancelled --within poll must not succeed")
+	}
 }

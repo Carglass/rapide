@@ -232,6 +232,10 @@ func stepCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	sentence := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if sentence == "" {
+		if *asJSON {
+			fmt.Fprintln(stdout, `{"error":"usage: rapide step '<Gherkin step sentence>'","exit_code":2}`)
+			return runner.ExitConfig
+		}
 		fmt.Fprintf(stderr, "usage: rapide step '<Gherkin step sentence>' [--doc '...']\nrun `rapide steps` to list defined steps\n")
 		return runner.ExitConfig
 	}
