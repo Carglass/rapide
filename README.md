@@ -109,7 +109,7 @@ See [docs/design.md](docs/design.md) for the full architecture and [fakesut/.rap
 
 ## Developing rapide
 
-See [AGENTS.md](AGENTS.md). In short: `make verify`.
+See [AGENTS.md](AGENTS.md). In short: `mise install`, then `mise exec -- make verify`.
 
 ## License
 
