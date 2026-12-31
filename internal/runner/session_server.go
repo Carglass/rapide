@@ -934,10 +934,12 @@ func (ls *liveSession) execStep(ctx context.Context, req StepRequest) ExecResult
 	}
 	if runErr != nil {
 		// Roll back saved vars from failed steps so follow-up checks and `promote`
-		// never depend on an unrecorded failing step; only clear observations if
-		// this step produced a new observation or evaluated no assertions.
+		// never depend on an unrecorded failing step; only keep a prior recorded
+		// observation when this step failed purely on an assertion without a new
+		// observation or transport error.
 		ls.sc.vars = prevVars
-		if ls.sc.obsSeq > prevObsSeq || res.Assertions == 0 {
+		pureAssertionFail := stepRes.Error != nil && stepRes.Error.Kind == "assertion" && ls.sc.obsSeq == prevObsSeq
+		if !pureAssertionFail {
 			ls.clearObservations()
 		}
 		res.Error = stepRes.Error
@@ -1289,6 +1291,8 @@ func (ls *liveSession) updateReportParticipant(rep *report.Participant) {
 }
 
 func (ls *liveSession) handleReset(w http.ResponseWriter, r *http.Request) {
+	// Drain request body so net/http detects client disconnect while waiting on execMu.
+	_, _ = io.Copy(io.Discard, r.Body)
 	ls.execMu.Lock()
 	ls.busy.Store(true)
 	defer func() {

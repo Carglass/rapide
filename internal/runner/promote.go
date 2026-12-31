@@ -406,11 +406,16 @@ func unquoteLeadingArg(s string) (val, rest string, ok bool) {
 		return "", "", false
 	}
 	q := s[0]
-	end := strings.IndexByte(s[1:], q)
-	if end < 0 {
-		return "", "", false
+	for i := 1; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == q {
+			return s[1:i], s[i+1:], true
+		}
 	}
-	return s[1 : 1+end], s[2+end:], true
+	return "", "", false
 }
 
 func matchBuiltinPromoted(action string, params map[string]any) (line, doc string, ok bool) {
