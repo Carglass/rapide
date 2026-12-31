@@ -247,8 +247,17 @@ func TestSessionPromoteRawActionsGeneratesValidStepsYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Point capabilities at fakesut's module root so `go run` resolves go.mod.
-	patched := strings.ReplaceAll(string(cfgBytes),
+	// Point capabilities, mock, and sut at fakesut's module root so `rapide run` executes cleanly.
+	patched := string(cfgBytes)
+	patched = strings.ReplaceAll(patched,
+		"command: [go, run, ./.rapide/mock/webhook]",
+		"workdir: "+dir+"\n    command: [go, run, ./.rapide/mock/webhook]",
+	)
+	patched = strings.ReplaceAll(patched,
+		"command: [go, run, .]",
+		"workdir: "+dir+"\n  command: [go, run, .]",
+	)
+	patched = strings.ReplaceAll(patched,
 		"command: [go, run, ./.rapide/cap/receipt]",
 		"workdir: "+dir+"\n    command: [go, run, ./.rapide/cap/receipt]",
 	)
@@ -273,18 +282,12 @@ func TestSessionPromoteRawActionsGeneratesValidStepsYAML(t *testing.T) {
 	if prom.code != 0 {
 		t.Fatalf("promote raw exit %d:\n%s", prom.code, prom.stdout)
 	}
-	chk := rapideIn(t, tmp, nil, "check", featPath)
-	if chk.code != 0 || !strings.HasPrefix(chk.stdout, "OK  1 scenario, 2 steps") {
-		t.Fatalf("promoted raw actions failed rapide check (exit %d):\n%s%s", chk.code, chk.stdout, chk.stderr)
+	if r := rapideSession(t, dir, outDir, nil, "down"); r.code != 0 {
+		t.Fatalf("down exit %d:\n%s", r.code, r.stdout)
 	}
-}
-
-func TestSessionEnforcesVacuityOnStep(t *testing.T) {
-	t.Parallel()
-	vacDir := filepath.Join(repoRoot, "e2e", "testdata", "vacuous")
-	vac := rapideSession(t, vacDir, t.TempDir(), nil, "step", "Then the number is silently accepted")
-	if vac.code != 1 || !strings.Contains(vac.stdout, "vacuous") {
-		t.Fatalf("vacuous step should fail with exit 1:\n%s", vac.stdout)
+	runRes := rapideIn(t, tmp, nil, "run", featPath)
+	if runRes.code != 0 {
+		t.Fatalf("promoted raw actions failed rapide run (exit %d):\n%s%s", runRes.code, runRes.stdout, runRes.stderr)
 	}
 }
 

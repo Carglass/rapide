@@ -99,9 +99,9 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
     --expect '{"status":200,"body":{"status":"confirmed"}}' \
     --within 3s                                           # VERIFIED (kernel polls until match)
   rapide step 'Given I am signed in'                      # reuse existing project step definitions in the live session
-  rapide restart                                          # rebuild/restart SUT after editing code (keeps services & proxies up)
-  rapide logs                                             # view SUT / participant / capability logs
   rapide promote --name "My verified behaviour"           # export verified session steps as a Gherkin scenario
+  rapide restart                                          # rebuild/restart SUT after editing code (starts a fresh segment)
+  rapide logs                                             # view SUT / participant / capability logs
   rapide down                                             # stop the live session and tear down its process tree
 
 ## Layout (.rapide/)

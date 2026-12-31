@@ -284,9 +284,22 @@ func waitForReadyFile(ctx context.Context, readyFile string, cmd *exec.Cmd, exit
 
 func renderAlreadyRunning(asJSON bool, out *report.Printer, st *SessionState, status *SessionStatus, reqSeed int64) int {
 	if asJSON {
+		parts := make([]*report.Participant, 0, len(status.Participants))
+		for _, p := range status.Participants {
+			parts = append(parts, &report.Participant{
+				Name:    p.Name,
+				Role:    p.Role,
+				Command: p.Command,
+				URL:     p.URL,
+				Port:    p.Port,
+				ReadyMS: p.ReadyMS,
+				Log:     p.Log,
+			})
+		}
 		return encodeJSONOut(out.W, &ReadyReport{
 			Ready:        true,
 			Session:      st.public(),
+			Participants: parts,
 			Proxies:      status.Proxies,
 			Capabilities: status.Capabilities,
 			ExitCode:     ExitPassed,
@@ -338,7 +351,9 @@ func Down(ctx context.Context, o DownOptions) int {
 	}
 	probe := probeSession(ctx, t.outBase, t.cfgPath)
 	if probe.err != nil {
-		if probe.state != nil && sut.ProcessAlive(probe.state.PID) {
+		// Only force-stop an unresponsive daemon belonging to THIS project;
+		// never touch another project's session (ExitConfig) or on Ctrl-C.
+		if probe.exitCode == ExitSUT && probe.state != nil && sessionLockHeld(t.outBase, probe.state.PID) {
 			if err := shutdownSession(ctx, probe.state, t.outBase); err != nil {
 				fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
 				return ExitFailed
@@ -573,7 +588,7 @@ func Restart(ctx context.Context, o RestartOptions) int {
 	for _, p := range res.Restarted {
 		t.out.ParticipantReady(p)
 	}
-	fmt.Fprintf(o.Stdout, "RESTARTED  %d participant%s in %s (prior observations and history cleared)\n",
+	fmt.Fprintf(o.Stdout, "RESTARTED  %d participant%s in %s (fresh segment: vars, proxies, observations, and history cleared)\n",
 		len(res.Restarted), plural(len(res.Restarted)), report.Duration(res.DurationMS))
 	if res.ConfigStale {
 		fmt.Fprintf(o.Stdout, "  note      rapide.yaml changed since this session started; run `rapide up --replace` to reload\n")
@@ -711,14 +726,15 @@ type sessionProbe struct {
 }
 
 // probeSession checks whether a live session daemon is running for targetCfgAbs.
-// It NEVER deletes session.json while the recorded PID is still alive.
+// It uses the daemon's advisory session.lock to distinguish a genuine live
+// daemon from a reused PID, and NEVER deletes session.json while the daemon is alive.
 func probeSession(ctx context.Context, outBase, targetCfgAbs string) sessionProbe {
 	st, err := readSessionState(outBase)
 	if err != nil {
 		return sessionProbe{}
 	}
-	if !sut.ProcessAlive(st.PID) {
-		_ = os.Remove(filepath.Join(outBase, sessionStateFile))
+	if !sessionDaemonAlive(outBase, st.PID) {
+		removeOwnedStateFile(outBase, st.SessionID)
 		return sessionProbe{}
 	}
 	if targetCfgAbs != "" && st.Config != "" && st.Config != targetCfgAbs {
@@ -735,8 +751,8 @@ func probeSession(ctx context.Context, outBase, targetCfgAbs string) sessionProb
 		if ctx.Err() != nil {
 			return sessionProbe{state: st, err: ctx.Err(), exitCode: ExitInterrupted}
 		}
-		if !sut.ProcessAlive(st.PID) {
-			_ = os.Remove(filepath.Join(outBase, sessionStateFile))
+		if !sessionDaemonAlive(outBase, st.PID) {
+			removeOwnedStateFile(outBase, st.SessionID)
 			return sessionProbe{}
 		}
 		return sessionProbe{
@@ -746,6 +762,27 @@ func probeSession(ctx context.Context, outBase, targetCfgAbs string) sessionProb
 		}
 	}
 	return sessionProbe{active: true, state: st, status: &status}
+}
+
+func sessionLockHeld(outBase string, pid int) bool {
+	if pid == os.Getpid() {
+		return true
+	}
+	return sut.IsFileLocked(filepath.Join(outBase, sessionLockFile))
+}
+
+func sessionDaemonAlive(outBase string, pid int) bool {
+	if !sut.ProcessAlive(pid) {
+		return false
+	}
+	if pid == os.Getpid() {
+		return true
+	}
+	lockPath := filepath.Join(outBase, sessionLockFile)
+	if _, err := os.Stat(lockPath); err == nil {
+		return sut.IsFileLocked(lockPath)
+	}
+	return true
 }
 
 func shutdownSession(ctx context.Context, st *SessionState, outBase string) error {
@@ -761,17 +798,26 @@ func shutdownSession(ctx context.Context, st *SessionState, outBase string) erro
 		}
 		return fmt.Errorf("in-process session %s did not finish shutdown", st.SessionID)
 	}
-	if waitPIDExit(st.PID, 5*time.Second) {
+	if waitDaemonExit(outBase, st.PID, 5*time.Second) {
+		removeOwnedStateFile(outBase, st.SessionID)
+		return nil
+	}
+	// Never signal a PID unless it still holds our session.lock (guards against PID reuse).
+	if !sessionLockHeld(outBase, st.PID) {
 		removeOwnedStateFile(outBase, st.SessionID)
 		return nil
 	}
 	sut.SignalPID(st.PID, false)
-	if waitPIDExit(st.PID, 3*time.Second) {
+	if waitDaemonExit(outBase, st.PID, 3*time.Second) {
+		removeOwnedStateFile(outBase, st.SessionID)
+		return nil
+	}
+	if !sessionLockHeld(outBase, st.PID) {
 		removeOwnedStateFile(outBase, st.SessionID)
 		return nil
 	}
 	sut.SignalPID(st.PID, true)
-	if waitPIDExit(st.PID, 2*time.Second) {
+	if waitDaemonExit(outBase, st.PID, 2*time.Second) {
 		removeOwnedStateFile(outBase, st.SessionID)
 		return nil
 	}
@@ -790,15 +836,15 @@ func waitStateRemoved(outBase, sessionID string, timeout time.Duration) bool {
 	return false
 }
 
-func waitPIDExit(pid int, timeout time.Duration) bool {
+func waitDaemonExit(outBase string, pid int, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if !sut.ProcessAlive(pid) {
+		if !sessionDaemonAlive(outBase, pid) {
 			return true
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	return !sut.ProcessAlive(pid)
+	return !sessionDaemonAlive(outBase, pid)
 }
 
 func removeOwnedStateFile(outBase, sessionID string) {

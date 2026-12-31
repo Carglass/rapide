@@ -51,12 +51,14 @@ rapide do proxy.calls proxy=webhook method=POST path=/events --expect '{"count":
 rapide step 'Given I am signed in'
 rapide step 'When "Ada" orders 1 "pen"'
 
-# Edit code, restart just the SUT (services & proxies stay warm), inspect logs
+# Promote verified checks into a regression scenario
+rapide promote --name "Ada places an order and verifies its receipt"
+
+# Edit code, restart just the SUT (starts a fresh segment; services & proxies stay warm), inspect logs
 rapide restart
 rapide logs
 
-# Promote verified checks into a regression scenario, then tear down cleanly
-rapide promote --name "Ada places an order and verifies its receipt"
+# Tear down cleanly
 rapide down
 ```
 

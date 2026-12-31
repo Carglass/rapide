@@ -162,6 +162,9 @@ func (p *Process) read(r io.ReadCloser) {
 		line := sc.Text()
 		p.mu.Lock()
 		p.lines = append(p.lines, line)
+		if len(p.lines) > 2000 {
+			p.lines = p.lines[len(p.lines)-2000:]
+		}
 		hook := p.onLine
 		fmt.Fprintln(p.logFile, line)
 		p.mu.Unlock()

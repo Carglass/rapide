@@ -105,14 +105,28 @@ func Promote(ctx context.Context, o PromoteOptions) int {
 }
 
 func writePromotedFiles(o PromoteOptions, t sessionTarget, featureText, stepsYAML string) error {
+	// Pre-check both destination paths before writing either so a failure never
+	// leaves half-written files behind.
+	if !o.Force {
+		if o.OutFeature != "" {
+			if err := checkNotExists(o.OutFeature); err != nil {
+				return err
+			}
+		}
+		if o.OutSteps != "" && stepsYAML != "" {
+			if err := checkNotExists(o.OutSteps); err != nil {
+				return err
+			}
+		}
+	}
 	if o.OutFeature != "" {
-		if err := writeNoClobber(o.OutFeature, []byte(featureText), o.Force); err != nil {
+		if err := writeFileCreatingDir(o.OutFeature, []byte(featureText)); err != nil {
 			return err
 		}
 		fmt.Fprintf(o.Stdout, "WROTE  %s\n", t.out.Abs(o.OutFeature))
 	}
 	if o.OutSteps != "" && stepsYAML != "" {
-		if err := writeNoClobber(o.OutSteps, []byte(stepsYAML), o.Force); err != nil {
+		if err := writeFileCreatingDir(o.OutSteps, []byte(stepsYAML)); err != nil {
 			return err
 		}
 		fmt.Fprintf(o.Stdout, "WROTE  %s\n", t.out.Abs(o.OutSteps))
@@ -120,14 +134,16 @@ func writePromotedFiles(o PromoteOptions, t sessionTarget, featureText, stepsYAM
 	return nil
 }
 
-func writeNoClobber(path string, data []byte, force bool) error {
-	if !force {
-		if _, err := os.Stat(path); err == nil {
-			return fmt.Errorf("%s already exists (pass --force to overwrite)", path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+func checkNotExists(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("%s already exists (pass --force to overwrite)", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
+	return nil
+}
+
+func writeFileCreatingDir(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -146,9 +162,11 @@ func renderPromoted(featureName, scenarioName string, entries []HistoryEntry) (f
 
 	var custom []promotedStepDef
 	stepIdx := 0
+	usedReqHeaders := sessionUsedRequestHeaders(entries)
 	for _, e := range entries {
 		if e.Kind == "step" {
-			line := e.Sentence
+			line, n := redactSensitiveHeaderStep(e.Sentence)
+			redacted += n
 			if !hasGherkinKeyword(line) {
 				kw := "When "
 				if e.Assertions > 0 {
@@ -160,10 +178,12 @@ func renderPromoted(featureName, scenarioName string, entries []HistoryEntry) (f
 			writePromotedDoc(&fb, e.DocString, e.DocMediaType)
 			continue
 		}
-		if line, doc, matched := matchBuiltinPromoted(e); matched {
-			fmt.Fprintf(&fb, "    %s\n", line)
-			writePromotedDoc(&fb, doc, "json")
-			continue
+		if !usedReqHeaders {
+			if line, doc, matched := matchBuiltinPromoted(e); matched {
+				fmt.Fprintf(&fb, "    %s\n", line)
+				writePromotedDoc(&fb, doc, "json")
+				continue
+			}
 		}
 		stepIdx++
 		kw, yamlKw := "When", "when"
@@ -189,6 +209,15 @@ func renderPromoted(featureName, scenarioName string, entries []HistoryEntry) (f
 	return fb.String(), stepsYAML, redacted
 }
 
+func isSensitiveParamKey(name string) bool {
+	switch strings.ToLower(name) {
+	case "bearer", "token", "api_key", "apikey", "password", "secret", "access_token", "auth_token":
+		return true
+	default:
+		return false
+	}
+}
+
 func sanitizePromotedParams(params map[string]any) (map[string]any, int) {
 	if params == nil {
 		return nil, 0
@@ -196,7 +225,7 @@ func sanitizePromotedParams(params map[string]any) (map[string]any, int) {
 	out := make(map[string]any, len(params))
 	redacted := 0
 	for k, v := range params {
-		if k == "bearer" {
+		if isSensitiveParamKey(k) {
 			if s, ok := v.(string); ok && s != "" && !expr.HasTemplate(s) {
 				out[k] = "{{ env.RAPIDE_TOKEN }}"
 				redacted++
@@ -207,7 +236,7 @@ func sanitizePromotedParams(params map[string]any) (map[string]any, int) {
 			if hm, ok := v.(map[string]any); ok {
 				cleanH := make(map[string]any, len(hm))
 				for hk, hv := range hm {
-					if isSensitiveHeaderName(hk) {
+					if actions.IsSensitiveHeader(hk) {
 						if s, isStr := hv.(string); isStr && s != "" && !expr.HasTemplate(s) {
 							cleanH[hk] = "{{ env.RAPIDE_TOKEN }}"
 							redacted++
@@ -223,6 +252,43 @@ func sanitizePromotedParams(params map[string]any) (map[string]any, int) {
 		out[k] = v
 	}
 	return out, redacted
+}
+
+func sessionUsedRequestHeaders(entries []HistoryEntry) bool {
+	for _, e := range entries {
+		if e.Kind == "step" && strings.Contains(strings.ToLower(e.Sentence), "request header") {
+			return true
+		}
+		if e.Kind == "action" && e.Action == "set" {
+			for k := range e.Params {
+				if strings.HasPrefix(k, "request_headers") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// redactSensitiveHeaderStep replaces literal credential values in the built-in
+// `the request header "<name>" is "<value>"` step sentence before committing.
+func redactSensitiveHeaderStep(sentence string) (string, int) {
+	lower := strings.ToLower(sentence)
+	const marker = `the request header "`
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return sentence, 0
+	}
+	rest := sentence[idx+len(marker):]
+	name, after, ok := strings.Cut(rest, `" is "`)
+	if !ok || !actions.IsSensitiveHeader(name) || !strings.HasSuffix(after, `"`) {
+		return sentence, 0
+	}
+	val := after[:len(after)-1]
+	if val == "" || expr.HasTemplate(val) {
+		return sentence, 0
+	}
+	return sentence[:idx+len(marker)] + name + `" is "{{ env.RAPIDE_TOKEN }}"`, 1
 }
 
 func matchBuiltinPromoted(e HistoryEntry) (line, doc string, ok bool) {

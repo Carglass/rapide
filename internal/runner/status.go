@@ -263,14 +263,17 @@ func renderLiveSessionStatus(out *report.Printer, st *SessionStatus) {
 }
 
 func renderDeclaredProject(out *report.Printer, ps *ProjectStatus) {
-	if len(ps.Participants) > 0 {
+	switch {
+	case len(ps.Participants) > 0:
 		parts := make([]string, len(ps.Participants))
 		for i, p := range ps.Participants {
 			parts[i] = fmt.Sprintf("%s (%s, ready: %s)", p.Name, p.Role, p.Ready)
 		}
 		fmt.Fprintf(out.W, "services  %s\n", strings.Join(parts, "; "))
-	} else {
+	case len(ps.Proxies) == 0:
 		fmt.Fprintf(out.W, "services  none (one-shot `rapide do` works without `rapide up`)\n")
+	default:
+		fmt.Fprintf(out.W, "services  none (proxies require `rapide up`)\n")
 	}
 	if len(ps.Proxies) > 0 {
 		names := make([]string, len(ps.Proxies))

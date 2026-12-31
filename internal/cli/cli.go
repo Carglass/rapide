@@ -194,6 +194,10 @@ func doCmd(args []string, stdout, stderr io.Writer) int {
 	}
 	pos := fs.Args()
 	if len(pos) == 0 {
+		if *asJSON {
+			fmt.Fprintln(stdout, `{"error":"usage: rapide do <action> [key=value...]","exit_code":2}`)
+			return runner.ExitConfig
+		}
 		fmt.Fprintf(stderr, "usage: rapide do <action> [key=value...] [--params JSON] [--expect JSON] [--within 3s] [--for 400ms] [--save k=expr]\nrun `rapide actions` to list available actions\n")
 		return runner.ExitConfig
 	}
@@ -469,9 +473,11 @@ func interleave(args []string) []string {
 	}
 	out := make([]string, 0, len(flags)+len(positional)+len(afterSep)+1)
 	out = append(out, flags...)
-	out = append(out, positional...)
 	if hasSep {
 		out = append(out, "--")
+	}
+	out = append(out, positional...)
+	if hasSep {
 		out = append(out, afterSep...)
 	}
 	return out

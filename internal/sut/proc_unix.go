@@ -3,6 +3,7 @@
 package sut
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -39,6 +40,36 @@ func SignalPID(pid int, kill bool) {
 	if err := syscall.Kill(-pid, sig); err != nil {
 		_ = syscall.Kill(pid, sig)
 	}
+}
+
+// LockFile acquires a non-blocking exclusive advisory lock on path. The OS
+// releases the lock automatically when the returned file closes or the process
+// exits, preventing PID-reuse mistakes when inspecting stale state files.
+func LockFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// IsFileLocked reports whether another process currently holds an exclusive
+// advisory lock on path.
+func IsFileLocked(path string) bool {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
 }
 
 // SignalGroup signals the whole process group, so that the children of a

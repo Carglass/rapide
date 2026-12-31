@@ -16,6 +16,14 @@ func SetDetached(*exec.Cmd) {}
 // ProcessAlive reports whether pid is positive on non-Unix platforms.
 func ProcessAlive(pid int) bool { return pid > 0 }
 
+// LockFile opens path on non-Unix platforms where flock is unavailable.
+func LockFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+}
+
+// IsFileLocked returns false on non-Unix platforms without flock.
+func IsFileLocked(string) bool { return false }
+
 // SignalPID kills the process on non-Unix platforms.
 func SignalPID(pid int, _ bool) {
 	if pid <= 0 {

@@ -13,7 +13,10 @@ import (
 	"github.com/Carglass/rapide/internal/report"
 )
 
-const sessionStateFile = "session.json"
+const (
+	sessionStateFile = "session.json"
+	sessionLockFile  = "session.lock"
+)
 
 // SessionState is persisted to <out>/session.json (mode 0600) while a live
 // session is active.
@@ -245,11 +248,25 @@ func readSessionState(outBase string) (*SessionState, error) {
 	return &st, nil
 }
 
-func fileSHA256(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
+func configFingerprint(cfgPath string) string {
+	h := sha256.New()
+	add := func(p string) {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return
+		}
+		_, _ = h.Write([]byte(p))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(data)
+		_, _ = h.Write([]byte{0})
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	add(cfgPath)
+	dir := filepath.Dir(cfgPath)
+	stepFiles, _ := filepath.Glob(filepath.Join(dir, "steps", "*.yaml"))
+	more, _ := filepath.Glob(filepath.Join(dir, "steps", "*.yml"))
+	stepFiles = append(stepFiles, more...)
+	for _, f := range stepFiles {
+		add(f)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
