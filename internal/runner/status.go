@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,12 +30,16 @@ type ProjectStatus struct {
 	Version      string                `json:"rapide_version"`
 	Config       string                `json:"config"`
 	ProjectRoot  string                `json:"project_root"`
+	ConfigError  string                `json:"config_error,omitempty"`
+	FeatureError string                `json:"feature_error,omitempty"`
+	SessionError string                `json:"session_error,omitempty"`
 	Session      *SessionStatus        `json:"session"`
 	Participants []DeclaredParticipant `json:"participants,omitempty"`
 	Proxies      []DeclaredProxy       `json:"proxies,omitempty"`
 	Capabilities []string              `json:"capabilities,omitempty"`
 	Vars         []string              `json:"vars,omitempty"`
 	Faults       []string              `json:"faults,omitempty"`
+	SampleSteps  []string              `json:"sample_steps,omitempty"`
 	ProjectSteps int                   `json:"project_steps"`
 	BuiltinSteps int                   `json:"builtin_steps"`
 	Scenarios    int                   `json:"scenarios"`
@@ -58,56 +63,92 @@ type DeclaredProxy struct {
 // any running live session.
 func Status(ctx context.Context, o StatusOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	if o.ConfigPath == "" {
+		if _, err := config.Find(cwd); err != nil {
+			if o.AsJSON {
+				_ = encodeJSONOut(o.Stdout, map[string]any{
+					"error":     err.Error(),
+					"hint":      "create .rapide/rapide.yaml (run `rapide schema` for the format)",
+					"exit_code": ExitConfig,
+				})
+				return ExitConfig
+			}
+			fmt.Fprintf(o.Stdout, "NO SYSTEM DESCRIPTION\n  %v\n  run `rapide schema` to see the .rapide/rapide.yaml format and capability protocol\n", err)
+			return ExitConfig
+		}
+	}
+
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, o.AsJSON, true)
 	if code != ExitPassed {
 		return code
 	}
 
-	ps := buildProjectStatus(ctx, o.Version, t.cfgPath, t.cfg, t.outBase)
+	ps := buildProjectStatus(ctx, o.Version, t)
+	exitCode := ExitPassed
+	if ps.ConfigError != "" || ps.FeatureError != "" {
+		exitCode = ExitConfig
+	}
 	if o.AsJSON {
-		return encodeJSONOut(o.Stdout, ps)
+		_ = encodeJSONOut(o.Stdout, ps)
+		return exitCode
 	}
 	renderProjectStatus(t.out, ps)
-	return ExitPassed
+	return exitCode
 }
 
-func buildProjectStatus(ctx context.Context, version, cfgPath string, cfg *config.Config, outBase string) *ProjectStatus {
+func buildProjectStatus(ctx context.Context, version string, t sessionTarget) *ProjectStatus {
 	ps := &ProjectStatus{
 		Version:     version,
-		Config:      cfgPath,
-		ProjectRoot: cfg.ProjectRoot,
+		Config:      t.cfgPath,
+		ProjectRoot: t.cfg.ProjectRoot,
 	}
-	for _, p := range cfg.Participants {
+	if t.cfgErr != nil {
+		ps.ConfigError = t.cfgErr.Error()
+	}
+	for _, p := range t.cfg.Participants {
 		ps.Participants = append(ps.Participants, DeclaredParticipant{
 			Name:  p.Name,
 			Role:  p.Role,
 			Ready: readySummary(p.Ready),
 		})
 	}
-	for _, prx := range cfg.Proxies {
+	for _, prx := range t.cfg.Proxies {
 		ps.Proxies = append(ps.Proxies, DeclaredProxy{Name: prx.Name, Target: prx.Target})
 	}
-	for _, c := range cfg.Capabilities {
+	for _, c := range t.cfg.Capabilities {
 		ps.Capabilities = append(ps.Capabilities, c.Name)
 	}
-	for k := range cfg.Vars {
+	for k := range t.cfg.Vars {
 		ps.Vars = append(ps.Vars, k)
 	}
 	sort.Strings(ps.Vars)
-	for _, f := range cfg.Faults {
+	for _, f := range t.cfg.Faults {
 		ps.Faults = append(ps.Faults, f.Name)
 	}
-	for _, st := range cfg.Steps {
+	for _, st := range t.cfg.Steps {
 		if st.Builtin {
 			ps.BuiltinSteps++
-		} else {
-			ps.ProjectSteps++
+			continue
+		}
+		ps.ProjectSteps++
+		if len(ps.SampleSteps) < 3 {
+			ps.SampleSteps = append(ps.SampleSteps, fmt.Sprintf("%s %s", st.Keyword, st.Pattern))
 		}
 	}
-	ps.FeatureFiles, ps.Scenarios = countFeatures(cfg)
-	if _, live, ok := activeSession(ctx, outBase); ok {
-		ps.Session = live
-	} else {
+	files, scenarios, featErr := countFeatures(t.cfg)
+	ps.FeatureFiles = files
+	ps.Scenarios = scenarios
+	if featErr != nil {
+		ps.FeatureError = featErr.Error()
+	}
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	switch {
+	case probe.active:
+		ps.Session = probe.status
+	case probe.err != nil:
+		ps.Session = &SessionStatus{Running: probe.state != nil, Busy: true}
+		ps.SessionError = probe.err.Error()
+	default:
 		ps.Session = &SessionStatus{Running: false}
 	}
 	return ps
@@ -129,27 +170,40 @@ func readySummary(r config.Ready) string {
 	}
 }
 
-func countFeatures(cfg *config.Config) (files, scenarios int) {
+func countFeatures(cfg *config.Config) (files, scenarios int, err error) {
 	dir := filepath.Join(cfg.Dir, "features")
-	if _, err := os.Stat(dir); err != nil {
-		return 0, 0
+	if _, statErr := os.Stat(dir); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, statErr
 	}
 	loaded, err := feature.Load([]feature.Selector{{Path: dir}}, cfg.ProjectRoot)
 	if err != nil {
-		return 0, 0
+		return 0, 0, err
 	}
 	seen := map[string]bool{}
 	for _, sc := range loaded {
 		seen[sc.URI] = true
 	}
-	return len(seen), len(loaded)
+	return len(seen), len(loaded), nil
 }
 
 func renderProjectStatus(out *report.Printer, ps *ProjectStatus) {
 	fmt.Fprintf(out.W, "rapide %s · %s\n", ps.Version, out.Abs(ps.Config))
-	if ps.Session != nil && ps.Session.Running {
+	if ps.ConfigError != "" {
+		fmt.Fprintf(out.W, "config    ERROR: %s (run `rapide check` for details)\n", firstLineStr(ps.ConfigError))
+	}
+	if ps.FeatureError != "" {
+		fmt.Fprintf(out.W, "features  ERROR: %s\n", firstLineStr(ps.FeatureError))
+	}
+	switch {
+	case ps.SessionError != "":
+		fmt.Fprintf(out.W, "session   %s\n", ps.SessionError)
+		renderDeclaredProject(out, ps)
+	case ps.Session != nil && ps.Session.Running:
 		renderLiveSessionStatus(out, ps.Session)
-	} else {
+	default:
 		fmt.Fprintf(out.W, "session   not running\n")
 		renderDeclaredProject(out, ps)
 	}
@@ -163,12 +217,22 @@ func renderProjectStatus(out *report.Printer, ps *ProjectStatus) {
 		fmt.Fprintf(out.W, " · %d fault%s (%s)", len(ps.Faults), plural(len(ps.Faults)), strings.Join(ps.Faults, ", "))
 	}
 	fmt.Fprintln(out.W)
+	if len(ps.SampleSteps) > 0 {
+		fmt.Fprintf(out.W, "steps     %s\n", strings.Join(ps.SampleSteps, " · "))
+	}
 	renderNextCommands(out, ps)
 }
 
 func renderLiveSessionStatus(out *report.Printer, st *SessionStatus) {
-	fmt.Fprintf(out.W, "session   running · id %s · pid %d · up %s · seed %d\n",
-		st.SessionID, st.PID, report.Duration(st.UptimeMS), st.Seed)
+	busyTag := ""
+	if st.Busy {
+		busyTag = " · busy"
+	}
+	fmt.Fprintf(out.W, "session   running%s · id %s · pid %d · up %s · seed %d\n",
+		busyTag, st.SessionID, st.PID, report.Duration(st.UptimeMS), st.Seed)
+	if st.ConfigStale {
+		fmt.Fprintf(out.W, "  note      rapide.yaml changed since session started; run `rapide up --replace` to reload\n")
+	}
 	for _, p := range st.Participants {
 		state := "alive"
 		if !p.Alive {
@@ -242,4 +306,11 @@ func renderNextCommands(out *report.Printer, ps *ProjectStatus) {
 	fmt.Fprintf(out.W, "guard regressions:\n")
 	fmt.Fprintf(out.W, "  rapide run                      execute all %d scenario%s\n", ps.Scenarios, plural(ps.Scenarios))
 	fmt.Fprintf(out.W, "  rapide check | rapide prove | rapide actions | rapide steps\n")
+}
+
+func firstLineStr(s string) string {
+	if line, _, ok := strings.Cut(s, "\n"); ok {
+		return line
+	}
+	return s
 }

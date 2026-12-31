@@ -24,7 +24,7 @@ rapide is a **malleable black-box verifier** with **two goals on one stone kerne
 
 ## Goal 1: Verify a change (live session)
 
-Drop into a repository with `.rapide/rapide.yaml`, orient in one command, start a live session, and drive actions directly — no throwaway `.feature` files or `curl` scripts needed:
+Drop into a repository with `.rapide/rapide.yaml` (try it in [fakesut](fakesut)), orient in one command, start a live session, and drive actions directly — no throwaway `.feature` files or `curl` scripts needed:
 
 ```sh
 rapide status                                           # orient in one call: services, proxies, caps, scenarios
@@ -142,28 +142,11 @@ go install github.com/Carglass/rapide/cmd/rapide@latest
 
 ## Commands
 
-```sh
-# Discover this project (shift left)
-rapide status [--json]                          # instant overview: services, proxies, caps, scenarios, live session
-rapide actions [--json]                         # list core, bundled, and project capability actions with schemas
-rapide steps                                    # list the step vocabulary with file:line sources
-rapide schema [--json]                          # self-contained config & capability protocol spec
+Run `rapide --help` for flags. Commands split cleanly by role:
 
-# Verify a change (live session)
-rapide up [--seed N] [--replace]                # start participants, proxies, and capabilities
-rapide do <action> [k=v...] [--expect JSON]     # run one action (OBSERVED without --expect, VERIFIED with --expect)
-rapide step '<sentence>' [--doc '...']          # run a defined Gherkin step in the live session
-rapide logs [participant] [--tail N] [--all]    # inspect participant or capability logs
-rapide restart [participant] [--all]            # restart the SUT (default) or named participant
-rapide reset                                    # clear vars, proxy calls, history, and reset capabilities
-rapide promote [--name '...'] [--out-feature p] # render verified session steps as a Gherkin scenario
-rapide down                                     # stop the live session and tear down its process tree
-
-# Guard against regressions (committed scenarios)
-rapide check [paths...]                         # validate config, capability manifests, and resolve every step
-rapide run [paths...] [--tags '...'] [--seed N] # run scenarios (.feature files, folders, or file:line)
-rapide prove [paths...] [--fault name]          # prove observation sensitivity and declared faults
-```
+- **Discover:** `rapide status`, `rapide actions`, `rapide steps`, `rapide schema`
+- **Verify a change:** `rapide up`, `rapide do`, `rapide step`, `rapide logs`, `rapide restart`, `rapide reset`, `rapide promote`, `rapide down`
+- **Guard against regressions:** `rapide check`, `rapide run`, `rapide prove`
 
 rapide looks for `.rapide/rapide.yaml` from the current directory upwards. Regression runs write `report.json` (with SHA-256 verifier provenance, assertion counts, surface coverage, and evidence gaps), `junit.xml`, logs, artifacts, and per-scenario `timeline.jsonl` under `.rapide/out/<run-id>/` (with `.rapide/out/latest`). Live sessions write their state and `timeline.jsonl` under `.rapide/out/` as well, completely isolated from `rapide run`.
 
@@ -181,7 +164,7 @@ See [fakesut/.rapide](fakesut/.rapide) for a complete working example.
 
 ## Developing rapide
 
-See [AGENTS.md](AGENTS.md). In short: `mise install`, then `make verify`.
+See [AGENTS.md](AGENTS.md). Once per checkout: `mise trust && mise install`, then `make verify`.
 
 ## License
 

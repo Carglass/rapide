@@ -27,6 +27,20 @@ func ProcessAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
 
+// SignalPID sends SIGTERM (or SIGKILL when kill is true) to pid's process group.
+func SignalPID(pid int, kill bool) {
+	if pid <= 0 {
+		return
+	}
+	sig := syscall.SIGTERM
+	if kill {
+		sig = syscall.SIGKILL
+	}
+	if err := syscall.Kill(-pid, sig); err != nil {
+		_ = syscall.Kill(pid, sig)
+	}
+}
+
 // SignalGroup signals the whole process group, so that the children of a
 // wrapper such as `go run` or `npm start` stop too.
 func SignalGroup(cmd *exec.Cmd, kill bool) {

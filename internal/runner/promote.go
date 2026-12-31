@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,9 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/Carglass/rapide/internal/actions"
+	"github.com/Carglass/rapide/internal/expr"
 )
 
 // PromoteOptions configures `rapide promote`.
@@ -20,6 +24,7 @@ type PromoteOptions struct {
 	Name        string
 	OutFeature  string
 	OutSteps    string
+	Force       bool
 	Stdout      io.Writer
 }
 
@@ -35,19 +40,20 @@ type promotedStepDef struct {
 // verification into the committed regression suite.
 func Promote(ctx context.Context, o PromoteOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, false, true)
 	if code != ExitPassed {
 		return code
 	}
-	st, _, ok := activeSession(ctx, t.outBase)
-	if !ok {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  no live session is running\n  start one with: rapide up\n")
-		return ExitConfig
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	if probe.err != nil {
+		return emitClientError(o.Stdout, false, "SESSION ERROR", probe.err.Error(), probe.exitCode)
+	}
+	if !probe.active {
+		return emitClientError(o.Stdout, false, "SESSION ERROR", "no live session is running\nstart one with: rapide up", ExitConfig)
 	}
 	var hist HistoryResult
-	if err := sessionGet(ctx, st, "/history", &hist); err != nil {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
-		return ExitSUT
+	if err := sessionGet(ctx, probe.state, "/history", &hist); err != nil {
+		return emitSessionCallError(ctx, o.Stdout, false, err)
 	}
 	if len(hist.Entries) == 0 {
 		fmt.Fprintf(o.Stdout, "PROMOTE FAILED\n  session has no recorded actions or steps yet\n")
@@ -56,6 +62,17 @@ func Promote(ctx context.Context, o PromoteOptions) int {
 	if hist.VerifiedCount == 0 {
 		fmt.Fprintf(o.Stdout, "PROMOTE FAILED\n  session has 0 verified expectations (%d observed)\n  verify at least one expectation with --expect before promoting to a regression scenario\n", hist.ObservedCount)
 		return ExitFailed
+	}
+
+	// Decode RawParams with int64 precision preserved.
+	for i := range hist.Entries {
+		if len(hist.Entries[i].RawParams) > 0 && string(hist.Entries[i].RawParams) != "null" {
+			if decoded, err := actions.DecodeJSON(hist.Entries[i].RawParams); err == nil {
+				if m, ok := decoded.(map[string]any); ok {
+					hist.Entries[i].Params = m
+				}
+			}
+		}
 	}
 
 	featureName := o.FeatureName
@@ -67,29 +84,11 @@ func Promote(ctx context.Context, o PromoteOptions) int {
 		scenarioName = "Verified behaviour"
 	}
 
-	featureText, stepsYAML := renderPromoted(featureName, scenarioName, hist.Entries)
+	featureText, stepsYAML, redacted := renderPromoted(featureName, scenarioName, hist.Entries)
 
-	if o.OutFeature != "" {
-		if err := os.MkdirAll(filepath.Dir(o.OutFeature), 0o755); err != nil {
-			fmt.Fprintf(o.Stdout, "PROMOTE ERROR\n  %v\n", err)
-			return ExitConfig
-		}
-		if err := os.WriteFile(o.OutFeature, []byte(featureText), 0o644); err != nil {
-			fmt.Fprintf(o.Stdout, "PROMOTE ERROR\n  %v\n", err)
-			return ExitConfig
-		}
-		fmt.Fprintf(o.Stdout, "WROTE  %s\n", t.out.Abs(o.OutFeature))
-	}
-	if o.OutSteps != "" && stepsYAML != "" {
-		if err := os.MkdirAll(filepath.Dir(o.OutSteps), 0o755); err != nil {
-			fmt.Fprintf(o.Stdout, "PROMOTE ERROR\n  %v\n", err)
-			return ExitConfig
-		}
-		if err := os.WriteFile(o.OutSteps, []byte(stepsYAML), 0o644); err != nil {
-			fmt.Fprintf(o.Stdout, "PROMOTE ERROR\n  %v\n", err)
-			return ExitConfig
-		}
-		fmt.Fprintf(o.Stdout, "WROTE  %s\n", t.out.Abs(o.OutSteps))
+	if err := writePromotedFiles(o, t, featureText, stepsYAML); err != nil {
+		fmt.Fprintf(o.Stdout, "PROMOTE ERROR\n  %v\n", err)
+		return ExitConfig
 	}
 	if o.OutFeature == "" {
 		fmt.Fprint(o.Stdout, featureText)
@@ -99,13 +98,51 @@ func Promote(ctx context.Context, o PromoteOptions) int {
 	} else if o.OutSteps == "" && stepsYAML != "" {
 		fmt.Fprintf(o.Stdout, "\n# Add the step definitions below to .rapide/steps/promoted.yaml (or pass --out-steps):\n%s", stepsYAML)
 	}
+	if redacted > 0 {
+		fmt.Fprintf(o.Stdout, "\n# Note: %d literal secret parameter(s) were replaced with {{ env.RAPIDE_TOKEN }} to avoid committing credentials.\n", redacted)
+	}
 	return ExitPassed
 }
 
-func renderPromoted(featureName, scenarioName string, entries []HistoryEntry) (featureText, stepsYAML string) {
+func writePromotedFiles(o PromoteOptions, t sessionTarget, featureText, stepsYAML string) error {
+	if o.OutFeature != "" {
+		if err := writeNoClobber(o.OutFeature, []byte(featureText), o.Force); err != nil {
+			return err
+		}
+		fmt.Fprintf(o.Stdout, "WROTE  %s\n", t.out.Abs(o.OutFeature))
+	}
+	if o.OutSteps != "" && stepsYAML != "" {
+		if err := writeNoClobber(o.OutSteps, []byte(stepsYAML), o.Force); err != nil {
+			return err
+		}
+		fmt.Fprintf(o.Stdout, "WROTE  %s\n", t.out.Abs(o.OutSteps))
+	}
+	return nil
+}
+
+func writeNoClobber(path string, data []byte, force bool) error {
+	if !force {
+		if _, err := os.Stat(path); err == nil {
+			return fmt.Errorf("%s already exists (pass --force to overwrite)", path)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+func renderPromoted(featureName, scenarioName string, entries []HistoryEntry) (featureText, stepsYAML string, redacted int) {
 	var fb strings.Builder
 	fmt.Fprintf(&fb, "Feature: %s\n\n", featureName)
 	fmt.Fprintf(&fb, "  Scenario: %s\n", scenarioName)
+
+	prefix := strings.ReplaceAll(slug(scenarioName), "-", " ")
+	if prefix == "" {
+		prefix = "promoted"
+	}
 
 	var custom []promotedStepDef
 	stepIdx := 0
@@ -120,12 +157,12 @@ func renderPromoted(featureName, scenarioName string, entries []HistoryEntry) (f
 				line = kw + line
 			}
 			fmt.Fprintf(&fb, "    %s\n", line)
-			writePromotedDoc(&fb, e.DocString)
+			writePromotedDoc(&fb, e.DocString, e.DocMediaType)
 			continue
 		}
 		if line, doc, matched := matchBuiltinPromoted(e); matched {
 			fmt.Fprintf(&fb, "    %s\n", line)
-			writePromotedDoc(&fb, doc)
+			writePromotedDoc(&fb, doc, "json")
 			continue
 		}
 		stepIdx++
@@ -135,19 +172,57 @@ func renderPromoted(featureName, scenarioName string, entries []HistoryEntry) (f
 			kw, yamlKw = "Then", "then"
 			verb = "verifies"
 		}
-		pattern := fmt.Sprintf("session step %d %s %s", stepIdx, verb, e.Action)
+		pattern := fmt.Sprintf("%s step %d %s %s", prefix, stepIdx, verb, e.Action)
 		fmt.Fprintf(&fb, "    %s %s\n", kw, pattern)
+		sanitized, n := sanitizePromotedParams(e.Params)
+		redacted += n
 		custom = append(custom, promotedStepDef{
 			Keyword: yamlKw,
 			Pattern: pattern,
 			Action:  e.Action,
-			Params:  e.Params,
+			Params:  sanitized,
 		})
 	}
 	if len(custom) > 0 {
 		stepsYAML = renderPromotedStepsYAML(custom)
 	}
-	return fb.String(), stepsYAML
+	return fb.String(), stepsYAML, redacted
+}
+
+func sanitizePromotedParams(params map[string]any) (map[string]any, int) {
+	if params == nil {
+		return nil, 0
+	}
+	out := make(map[string]any, len(params))
+	redacted := 0
+	for k, v := range params {
+		if k == "bearer" {
+			if s, ok := v.(string); ok && s != "" && !expr.HasTemplate(s) {
+				out[k] = "{{ env.RAPIDE_TOKEN }}"
+				redacted++
+				continue
+			}
+		}
+		if k == "headers" {
+			if hm, ok := v.(map[string]any); ok {
+				cleanH := make(map[string]any, len(hm))
+				for hk, hv := range hm {
+					if isSensitiveHeaderName(hk) {
+						if s, isStr := hv.(string); isStr && s != "" && !expr.HasTemplate(s) {
+							cleanH[hk] = "{{ env.RAPIDE_TOKEN }}"
+							redacted++
+							continue
+						}
+					}
+					cleanH[hk] = hv
+				}
+				out[k] = cleanH
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out, redacted
 }
 
 func matchBuiltinPromoted(e HistoryEntry) (line, doc string, ok bool) {
@@ -163,11 +238,14 @@ func matchBuiltinPromoted(e HistoryEntry) (line, doc string, ok bool) {
 
 func matchBuiltinHTTP(p map[string]any) (line, doc string, ok bool) {
 	pathStr, hasPath := p["path"].(string)
-	if !hasPath {
+	if !hasPath || expr.HasTemplate(pathStr) {
 		return "", "", false
 	}
 	method := "GET"
 	if m, hasM := p["method"].(string); hasM && m != "" {
+		if expr.HasTemplate(m) {
+			return "", "", false
+		}
 		method = strings.ToUpper(m)
 	}
 	for k := range p {
@@ -204,11 +282,15 @@ func matchBuiltinExpectResponse(p map[string]any) (line, doc string, ok bool) {
 	return "", "", false
 }
 
-func writePromotedDoc(fb *strings.Builder, doc string) {
+func writePromotedDoc(fb *strings.Builder, doc, mediaType string) {
 	if doc == "" {
 		return
 	}
-	fmt.Fprintf(fb, "      \"\"\"json\n")
+	if mediaType != "" {
+		fmt.Fprintf(fb, "      \"\"\"%s\n", mediaType)
+	} else {
+		fmt.Fprintf(fb, "      \"\"\"\n")
+	}
 	for line := range strings.SplitSeq(strings.TrimRight(doc, "\n"), "\n") {
 		fmt.Fprintf(fb, "      %s\n", line)
 	}

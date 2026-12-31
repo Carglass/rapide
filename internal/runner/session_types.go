@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,18 +15,48 @@ import (
 
 const sessionStateFile = "session.json"
 
-// SessionState is persisted to <out>/session.json while a live session is active.
+// SessionState is persisted to <out>/session.json (mode 0600) while a live
+// session is active.
 type SessionState struct {
 	SessionID   string    `json:"session_id"`
 	PID         int       `json:"pid"`
 	URL         string    `json:"url"`
 	Token       string    `json:"token"`
 	Config      string    `json:"config"`
+	ConfigHash  string    `json:"config_hash,omitempty"`
 	ProjectRoot string    `json:"project_root"`
 	SessionDir  string    `json:"session_dir"`
 	Timeline    string    `json:"timeline"`
 	StartedAt   time.Time `json:"started_at"`
 	Seed        int64     `json:"seed"`
+}
+
+// PublicSessionState omits the private daemon bearer token for JSON output.
+type PublicSessionState struct {
+	SessionID   string    `json:"session_id"`
+	PID         int       `json:"pid"`
+	Config      string    `json:"config"`
+	ProjectRoot string    `json:"project_root"`
+	SessionDir  string    `json:"session_dir"`
+	Timeline    string    `json:"timeline"`
+	StartedAt   time.Time `json:"started_at"`
+	Seed        int64     `json:"seed"`
+}
+
+func (s *SessionState) public() *PublicSessionState {
+	if s == nil {
+		return nil
+	}
+	return &PublicSessionState{
+		SessionID:   s.SessionID,
+		PID:         s.PID,
+		Config:      s.Config,
+		ProjectRoot: s.ProjectRoot,
+		SessionDir:  s.SessionDir,
+		Timeline:    s.Timeline,
+		StartedAt:   s.StartedAt,
+		Seed:        s.Seed,
+	}
 }
 
 // ProxyInfo describes a running recording proxy.
@@ -45,7 +77,7 @@ type CapabilityInfo struct {
 // ReadyReport is written atomically by the session daemon once startup finishes or fails.
 type ReadyReport struct {
 	Ready        bool                  `json:"ready"`
-	State        *SessionState         `json:"state,omitempty"`
+	Session      *PublicSessionState   `json:"session,omitempty"`
 	Participants []*report.Participant `json:"participants,omitempty"`
 	Proxies      []ProxyInfo           `json:"proxies,omitempty"`
 	Capabilities []CapabilityInfo      `json:"capabilities,omitempty"`
@@ -69,14 +101,16 @@ type ParticipantStatus struct {
 // SessionStatus is returned by GET /status on a live session daemon.
 type SessionStatus struct {
 	Running       bool                `json:"running"`
-	SessionID     string              `json:"session_id"`
-	PID           int                 `json:"pid"`
+	Busy          bool                `json:"busy,omitempty"`
+	SessionID     string              `json:"session_id,omitempty"`
+	PID           int                 `json:"pid,omitempty"`
 	StartedAt     time.Time           `json:"started_at"`
-	UptimeMS      int64               `json:"uptime_ms"`
-	Seed          int64               `json:"seed"`
-	Config        string              `json:"config"`
-	SessionDir    string              `json:"session_dir"`
-	Timeline      string              `json:"timeline"`
+	UptimeMS      int64               `json:"uptime_ms,omitempty"`
+	Seed          int64               `json:"seed,omitempty"`
+	Config        string              `json:"config,omitempty"`
+	ConfigStale   bool                `json:"config_stale,omitempty"`
+	SessionDir    string              `json:"session_dir,omitempty"`
+	Timeline      string              `json:"timeline,omitempty"`
 	Participants  []ParticipantStatus `json:"participants,omitempty"`
 	Proxies       []ProxyInfo         `json:"proxies,omitempty"`
 	Capabilities  []CapabilityInfo    `json:"capabilities,omitempty"`
@@ -119,6 +153,7 @@ type ExecResult struct {
 	SUTLog     []string              `json:"sut_log,omitempty"`
 	ProxyCalls []proxy.Call          `json:"proxy_calls,omitempty"`
 	Timeline   string                `json:"timeline,omitempty"`
+	Note       string                `json:"note,omitempty"`
 	Error      *report.StepError     `json:"error,omitempty"`
 	RunError   *report.RunError      `json:"run_error,omitempty"`
 }
@@ -133,6 +168,7 @@ type RestartRequest struct {
 type RestartResult struct {
 	Restarted    []*report.Participant `json:"restarted,omitempty"`
 	Proxies      []ProxyInfo           `json:"proxies,omitempty"`
+	ConfigStale  bool                  `json:"config_stale,omitempty"`
 	Error        *report.RunError      `json:"error,omitempty"`
 	ExitCode     int                   `json:"exit_code"`
 	DurationMS   int64                 `json:"duration_ms"`
@@ -149,7 +185,9 @@ type ResetResult struct {
 
 // LogsResult is returned by GET /logs.
 type LogsResult struct {
-	Sources []LogSource `json:"sources"`
+	Sources  []LogSource `json:"sources,omitempty"`
+	Error    string      `json:"error,omitempty"`
+	ExitCode int         `json:"exit_code"`
 }
 
 // LogSource holds lines captured for one participant or capability.
@@ -159,15 +197,17 @@ type LogSource struct {
 	Lines []string `json:"lines"`
 }
 
-// HistoryEntry records one successful action or step in a live session for promotion.
+// HistoryEntry records one action or step in a live session for promotion.
 type HistoryEntry struct {
-	Kind       string         `json:"kind"` // "action" or "step"
-	Action     string         `json:"action,omitempty"`
-	Params     map[string]any `json:"params,omitempty"`
-	Sentence   string         `json:"sentence,omitempty"`
-	DocString  string         `json:"doc_string,omitempty"`
-	Assertions int            `json:"assertions"`
-	Status     string         `json:"status"`
+	Kind         string          `json:"kind"` // "action" or "step"
+	Action       string          `json:"action,omitempty"`
+	Params       map[string]any  `json:"-"`
+	RawParams    json.RawMessage `json:"params,omitempty"`
+	Sentence     string          `json:"sentence,omitempty"`
+	DocString    string          `json:"doc_string,omitempty"`
+	DocMediaType string          `json:"doc_media_type,omitempty"`
+	Assertions   int             `json:"assertions"`
+	Status       string          `json:"status"`
 }
 
 // HistoryResult is returned by GET /history.
@@ -203,4 +243,13 @@ func readSessionState(outBase string) (*SessionState, error) {
 		return nil, err
 	}
 	return &st, nil
+}
+
+func fileSHA256(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }

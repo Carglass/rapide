@@ -18,14 +18,13 @@ import (
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/Carglass/rapide/internal/actions"
-	"github.com/Carglass/rapide/internal/capability"
 	"github.com/Carglass/rapide/internal/config"
 	"github.com/Carglass/rapide/internal/expr"
 	"github.com/Carglass/rapide/internal/match"
-	"github.com/Carglass/rapide/internal/proxy"
 	"github.com/Carglass/rapide/internal/report"
-	"github.com/Carglass/rapide/internal/steps"
 	"github.com/Carglass/rapide/internal/sut"
 )
 
@@ -34,7 +33,7 @@ type UpOptions struct {
 	ConfigPath  string
 	OutDir      string
 	Seed        int64
-	IdleTimeout time.Duration
+	IdleTimeout time.Duration // 0 disables idle expiry
 	Replace     bool
 	AsJSON      bool
 	Version     string
@@ -109,48 +108,56 @@ type DownOptions struct {
 // proxy, and capability is ready.
 func Up(ctx context.Context, o UpOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, o.AsJSON, false)
 	if code != ExitPassed {
 		return code
 	}
+	if err := os.MkdirAll(t.outBase, 0o755); err != nil {
+		return emitClientError(o.Stdout, o.AsJSON, "CONFIG ERROR", err.Error(), ExitConfig)
+	}
+	ensureOutGitignore(t.outBase)
 
-	if existing, status, ok := activeSession(ctx, t.outBase); ok {
-		if !o.Replace {
-			return renderAlreadyRunning(o.AsJSON, t.out, existing, status)
+	unlock, lockErr := acquireUpLock(ctx, t.outBase)
+	if lockErr != nil {
+		if ctx.Err() != nil {
+			return ExitInterrupted
 		}
-		_ = shutdownSession(ctx, existing, t.outBase)
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", lockErr.Error(), ExitSUT)
+	}
+	defer unlock()
+
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	if probe.err != nil {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", probe.err.Error(), probe.exitCode)
+	}
+	if probe.active {
+		if !o.Replace {
+			return renderAlreadyRunning(o.AsJSON, t.out, probe.state, probe.status, o.Seed)
+		}
+		if err := shutdownSession(ctx, probe.state, t.outBase); err != nil {
+			return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", err.Error(), ExitSUT)
+		}
 	}
 
 	exe, err := os.Executable()
 	if err != nil {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  could not locate rapide binary: %v\n", err)
-		return ExitSUT
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", "could not locate rapide binary: "+err.Error(), ExitSUT)
 	}
-	if err := os.MkdirAll(t.outBase, 0o755); err != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-		return ExitConfig
-	}
-	ensureOutGitignore(t.outBase)
 	readyFile := filepath.Join(t.outBase, fmt.Sprintf(".ready-%d-%s.json", os.Getpid(), randomToken()[:8]))
 	defer func() { _ = os.Remove(readyFile) }()
 
-	idle := o.IdleTimeout
-	if idle == 0 {
-		idle = 30 * time.Minute
-	}
 	serveArgs := []string{
 		"_serve",
 		"--config", t.cfgPath,
 		"--out", t.outBase,
 		"--seed", strconv.FormatInt(o.Seed, 10),
-		"--idle-timeout", idle.String(),
+		"--idle-timeout", o.IdleTimeout.String(),
 		"--ready-file", readyFile,
 	}
 	logPath := filepath.Join(t.outBase, "session-daemon.log")
 	logFile, err := os.Create(logPath)
 	if err != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-		return ExitConfig
+		return emitClientError(o.Stdout, o.AsJSON, "CONFIG ERROR", err.Error(), ExitConfig)
 	}
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), exe, serveArgs...)
 	cmd.Dir = t.cfg.ProjectRoot
@@ -161,8 +168,7 @@ func Up(ctx context.Context, o UpOptions) int {
 	sut.SetDetached(cmd)
 	if err := cmd.Start(); err != nil {
 		logFile.Close()
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  could not start session daemon: %v\n", err)
-		return ExitSUT
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", "could not start session daemon: "+err.Error(), ExitSUT)
 	}
 	logFile.Close()
 
@@ -174,21 +180,29 @@ func Up(ctx context.Context, o UpOptions) int {
 
 	ready, waitCode := waitForReadyFile(ctx, readyFile, cmd, exited)
 	if waitCode != ExitPassed {
-		if ready != nil && ready.Error != nil {
-			t.out.RunError(ready.Error, "")
-			return waitCode
-		}
 		if waitCode == ExitInterrupted {
 			return ExitInterrupted
 		}
-		tail := readFileTail(logPath, 20)
-		fmt.Fprintf(o.Stdout, "SESSION FAILED\n  daemon exited before becoming ready\n")
-		for _, line := range tail {
-			fmt.Fprintf(o.Stdout, "  %s\n", line)
+		if ready != nil && ready.Error != nil {
+			if o.AsJSON {
+				_ = encodeJSONOut(o.Stdout, ready)
+				return waitCode
+			}
+			t.out.RunError(ready.Error, "")
+			return waitCode
 		}
-		return waitCode
+		tail := readFileTail(logPath, 20)
+		msg := "daemon exited before becoming ready"
+		if len(tail) > 0 {
+			msg += "\n" + strings.Join(tail, "\n")
+		}
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION FAILED", msg, waitCode)
 	}
 	if ready.Error != nil {
+		if o.AsJSON {
+			_ = encodeJSONOut(o.Stdout, ready)
+			return ready.ExitCode
+		}
 		t.out.RunError(ready.Error, "")
 		return ready.ExitCode
 	}
@@ -197,6 +211,37 @@ func Up(ctx context.Context, o UpOptions) int {
 	}
 	renderUpReady(t.out, o.Version, t.cfgPath, ready)
 	return ExitPassed
+}
+
+func acquireUpLock(ctx context.Context, outBase string) (func(), error) {
+	lockPath := filepath.Join(outBase, ".up.lock")
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		// Recover from a crashed holder if its PID is no longer alive.
+		if data, rerr := os.ReadFile(lockPath); rerr == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(data))); perr == nil && pid > 0 && !sut.ProcessAlive(pid) {
+				_ = os.Remove(lockPath)
+				continue
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for another `rapide up` (lock: %s)", lockPath)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 func waitForReadyFile(ctx context.Context, readyFile string, cmd *exec.Cmd, exited <-chan struct{}) (*ReadyReport, int) {
@@ -237,11 +282,23 @@ func waitForReadyFile(ctx context.Context, readyFile string, cmd *exec.Cmd, exit
 	}
 }
 
-func renderAlreadyRunning(asJSON bool, out *report.Printer, st *SessionState, status *SessionStatus) int {
+func renderAlreadyRunning(asJSON bool, out *report.Printer, st *SessionState, status *SessionStatus, reqSeed int64) int {
 	if asJSON {
-		return encodeJSONOut(out.W, status)
+		return encodeJSONOut(out.W, &ReadyReport{
+			Ready:        true,
+			Session:      st.public(),
+			Proxies:      status.Proxies,
+			Capabilities: status.Capabilities,
+			ExitCode:     ExitPassed,
+		})
 	}
 	fmt.Fprintf(out.W, "READY  live session %s already running (pid %d, seed %d)\n", st.SessionID, st.PID, st.Seed)
+	if status.ConfigStale {
+		fmt.Fprintf(out.W, "  note      rapide.yaml changed since this session started; run `rapide up --replace` to reload\n")
+	}
+	if reqSeed != 0 && reqSeed != st.Seed {
+		fmt.Fprintf(out.W, "  note      ignoring --seed %d (running with seed %d; pass --replace to start fresh)\n", reqSeed, st.Seed)
+	}
 	for _, p := range status.Participants {
 		if p.URL != "" {
 			fmt.Fprintf(out.W, "  %-9s %s\n", p.Name, p.URL)
@@ -255,7 +312,7 @@ func renderAlreadyRunning(asJSON bool, out *report.Printer, st *SessionState, st
 }
 
 func renderUpReady(out *report.Printer, version, cfgPath string, r *ReadyReport) {
-	fmt.Fprintf(out.W, "rapide %s · %s · live session %s · seed %d\n", version, out.Abs(cfgPath), r.State.SessionID, r.State.Seed)
+	fmt.Fprintf(out.W, "rapide %s · %s · live session %s · seed %d\n", version, out.Abs(cfgPath), r.Session.SessionID, r.Session.Seed)
 	for _, p := range r.Participants {
 		out.ParticipantReady(p)
 	}
@@ -266,7 +323,7 @@ func renderUpReady(out *report.Printer, version, cfgPath string, r *ReadyReport)
 		fmt.Fprintf(out.W, "%-9s %s (%s): %s\n", "cap", c.Name, c.Lifecycle, strings.Join(c.Actions, ", "))
 	}
 	fmt.Fprintf(out.W, "\nREADY  live session active\n")
-	fmt.Fprintf(out.W, "  timeline  %s\n", out.Abs(r.State.Timeline))
+	fmt.Fprintf(out.W, "  timeline  %s\n", out.Abs(r.Session.Timeline))
 	fmt.Fprintf(out.W, "  next      rapide do <action> [key=value...] [--expect JSON]\n")
 	fmt.Fprintf(out.W, "            rapide step '<sentence>'\n")
 	fmt.Fprintf(out.W, "            rapide restart | rapide logs | rapide promote | rapide down\n")
@@ -275,20 +332,32 @@ func renderUpReady(out *report.Printer, version, cfgPath string, r *ReadyReport)
 // Down stops the active live session and tears down its entire process tree.
 func Down(ctx context.Context, o DownOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, false, true)
 	if code != ExitPassed {
 		return code
 	}
-	st, _, ok := activeSession(ctx, t.outBase)
-	if !ok {
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	if probe.err != nil {
+		if probe.state != nil && sut.ProcessAlive(probe.state.PID) {
+			if err := shutdownSession(ctx, probe.state, t.outBase); err != nil {
+				fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
+				return ExitFailed
+			}
+			fmt.Fprintf(o.Stdout, "STOPPED  live session %s\n", probe.state.SessionID)
+			return ExitPassed
+		}
+		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", probe.err)
+		return probe.exitCode
+	}
+	if !probe.active {
 		fmt.Fprintf(o.Stdout, "no live session is running\n")
 		return ExitPassed
 	}
-	if err := shutdownSession(ctx, st, t.outBase); err != nil {
+	if err := shutdownSession(ctx, probe.state, t.outBase); err != nil {
 		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
 		return ExitFailed
 	}
-	fmt.Fprintf(o.Stdout, "STOPPED  live session %s\n", st.SessionID)
+	fmt.Fprintf(o.Stdout, "STOPPED  live session %s\n", probe.state.SessionID)
 	return ExitPassed
 }
 
@@ -297,25 +366,28 @@ func Down(ctx context.Context, o DownOptions) int {
 // proxies.
 func Do(ctx context.Context, o DoOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, o.AsJSON, false)
 	if code != ExitPassed {
 		return code
 	}
-	st, status, ok := activeSession(ctx, t.outBase)
-	if !ok {
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	if probe.err != nil {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", probe.err.Error(), probe.exitCode)
+	}
+	if !probe.active {
 		if len(t.cfg.Participants) == 0 && len(t.cfg.Proxies) == 0 {
-			return doOneShot(ctx, t.cfg, o, t.out)
+			return runOneShotAction(ctx, t, o)
 		}
 		names := make([]string, len(t.cfg.Participants))
 		for i, p := range t.cfg.Participants {
 			names[i] = p.Name
 		}
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  no live session is running (project declares participants: %s)\n  start one with: rapide up\n", strings.Join(names, ", "))
-		return ExitConfig
+		msg := fmt.Sprintf("no live session is running (project declares participants: %s)\nstart one with: rapide up", strings.Join(names, ", "))
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", msg, ExitConfig)
 	}
 
 	var spec *actions.Spec
-	for _, sp := range status.ActionSpecs {
+	for _, sp := range probe.status.ActionSpecs {
 		if sp.Name == o.Action {
 			spec = sp
 			break
@@ -323,218 +395,189 @@ func Do(ctx context.Context, o DoOptions) int {
 	}
 	params, err := buildDoParams(spec, o)
 	if err != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-		return ExitConfig
+		return emitClientError(o.Stdout, o.AsJSON, "CONFIG ERROR", err.Error(), ExitConfig)
 	}
 	rawParams, err := json.Marshal(params)
 	if err != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-		return ExitConfig
+		return emitClientError(o.Stdout, o.AsJSON, "CONFIG ERROR", err.Error(), ExitConfig)
 	}
 	var res ExecResult
-	if err := sessionPost(ctx, st, "/do", DoRequest{Action: o.Action, RawParams: rawParams}, &res); err != nil {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
-		return ExitSUT
+	if err := sessionPost(ctx, probe.state, "/do", DoRequest{Action: o.Action, RawParams: rawParams}, &res); err != nil {
+		return emitSessionCallError(ctx, o.Stdout, o.AsJSON, err)
 	}
 	return renderExecResult(t.out, o.AsJSON, &res)
 }
 
-func doOneShot(ctx context.Context, cfg *config.Config, o DoOptions, out *report.Printer) int {
-	engine, err := expr.New()
-	if err != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-		return ExitConfig
-	}
-	reg := actions.NewRegistry()
-	proxy.RegisterAction(reg, map[string]*proxy.Instance{})
-	previewBase, varErr := PreviewBaseScope(cfg, engine)
-	if varErr != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", varErr)
-		return ExitConfig
-	}
-	caps, capErrs := capability.Load(ctx, cfg, reg, engine, previewBase)
-	if len(capErrs) > 0 {
-		out.RunError(makeConfigRunError(capErrs), "")
-		return ExitConfig
-	}
-	defer caps.Close()
-
-	spec, _ := reg.Lookup(o.Action)
-	params, err := buildDoParams(spec, o)
-	if err != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-		return ExitConfig
-	}
-	act := &config.Action{Name: o.Action, Params: params, Source: "cli"}
-	if err := reg.ValidateAction(act); err != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-		return ExitConfig
-	}
-
-	outBase := o.OutDir
-	if outBase == "" {
-		outBase = filepath.Join(cfg.Dir, "out")
-	}
-	outBase, _ = filepath.Abs(outBase)
-	runID := newRunID()
-	runDir := filepath.Join(outBase, "oneshot-"+runID)
-	_ = os.MkdirAll(runDir, 0o755)
-	ensureOutGitignore(outBase)
-
-	r := &run{
-		cfg:     cfg,
-		rep:     &report.Report{Version: o.Version, RunID: runID, Seed: 1, StartedAt: time.Now(), Config: cfg.Path},
-		runDir:  runDir,
-		out:     out,
-		engine:  engine,
-		reg:     reg,
-		caps:    caps,
-		proxies: map[string]*proxy.Instance{},
-		covSeen: map[string]bool{},
-		gapSeen: map[string]bool{},
-	}
-	_ = r.initBaseScope()
-	if err := caps.PrepareRun(runDir, r.base, nil, nil); err != nil {
-		fmt.Fprintf(o.Stdout, "CAPABILITY ERROR\n  %v\n", err)
-		return ExitSUT
-	}
-	tlPath := filepath.Join(runDir, "timeline.jsonl")
-	tl := newTimeline(tlPath, time.Now())
-	defer tl.close()
-	ls := &liveSession{
-		r:         r,
-		state:     &SessionState{SessionID: runID, SessionDir: runDir, Timeline: tlPath},
-		startedAt: time.Now(),
-		partLogs:  map[string][]string{},
-	}
-	ls.sc = ls.newScenarioState(tl)
-	_ = caps.BeforeScenario(ctx, ls.sc.info)
-	res := ls.execAction(ctx, DoRequest{Action: o.Action, Params: params})
-	return renderExecResult(out, o.AsJSON, &res)
-}
-
-// Step runs one Gherkin step sentence in the active live session.
+// Step runs one Gherkin step sentence in the active live session (or one-shot
+// when no participants or proxies are declared).
 func Step(ctx context.Context, o StepOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, o.AsJSON, false)
 	if code != ExitPassed {
 		return code
 	}
-	st, _, ok := activeSession(ctx, t.outBase)
-	if !ok {
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	if probe.err != nil {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", probe.err.Error(), probe.exitCode)
+	}
+	if !probe.active {
 		if len(t.cfg.Participants) == 0 && len(t.cfg.Proxies) == 0 {
-			return stepOneShot(ctx, t.cfg, o, t.out)
+			return runOneShotStep(ctx, t, o)
 		}
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  no live session is running\n  start one with: rapide up\n")
-		return ExitConfig
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", "no live session is running\nstart one with: rapide up", ExitConfig)
 	}
 	var res ExecResult
-	err := sessionPost(ctx, st, "/step", StepRequest{
+	err := sessionPost(ctx, probe.state, "/step", StepRequest{
 		Sentence:     o.Sentence,
 		DocString:    o.DocString,
 		DocMediaType: o.DocMediaType,
 	}, &res)
 	if err != nil {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
-		return ExitSUT
+		return emitSessionCallError(ctx, o.Stdout, o.AsJSON, err)
 	}
 	return renderExecResult(t.out, o.AsJSON, &res)
 }
 
-func stepOneShot(ctx context.Context, cfg *config.Config, o StepOptions, out *report.Printer) int {
-	engine, err := expr.New()
-	if err != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-		return ExitConfig
+func newOneShotSession(ctx context.Context, t sessionTarget, version string) (*liveSession, func(), *report.RunError, int) {
+	vp, runErr, code := loadValidatedProject(ctx, t.cfgPath)
+	if code != ExitPassed {
+		return nil, nil, runErr, code
 	}
-	reg := actions.NewRegistry()
-	proxy.RegisterAction(reg, map[string]*proxy.Instance{})
-	previewBase, varErr := PreviewBaseScope(cfg, engine)
-	if varErr != nil {
-		fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", varErr)
-		return ExitConfig
-	}
-	caps, capErrs := capability.Load(ctx, cfg, reg, engine, previewBase)
-	if len(capErrs) > 0 {
-		out.RunError(makeConfigRunError(capErrs), "")
-		return ExitConfig
-	}
-	defer caps.Close()
-	stepReg, stepErr := steps.New(cfg)
-	if stepErr != nil {
-		out.RunError(makeConfigRunError(stepErr), "")
-		return ExitConfig
-	}
-
-	outBase := o.OutDir
-	if outBase == "" {
-		outBase = filepath.Join(cfg.Dir, "out")
-	}
-	outBase, _ = filepath.Abs(outBase)
 	runID := newRunID()
-	runDir := filepath.Join(outBase, "oneshot-"+runID)
-	_ = os.MkdirAll(runDir, 0o755)
-	ensureOutGitignore(outBase)
+	runDir := filepath.Join(t.outBase, "oneshot-"+runID)
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		vp.caps.Close()
+		return nil, nil, makeConfigRunError(err), ExitConfig
+	}
+	ensureOutGitignore(t.outBase)
+	pruneOutPrefix(t.outBase, "oneshot-", filepath.Base(runDir))
 
+	startedAt := time.Now()
 	r := &run{
-		cfg:     cfg,
-		rep:     &report.Report{Version: o.Version, RunID: runID, Seed: 1, StartedAt: time.Now(), Config: cfg.Path},
+		cfg:     vp.cfg,
+		rep:     &report.Report{Version: version, RunID: runID, Seed: 1, StartedAt: startedAt, Config: t.cfgPath},
 		runDir:  runDir,
-		out:     out,
-		engine:  engine,
-		reg:     reg,
-		caps:    caps,
-		proxies: map[string]*proxy.Instance{},
+		out:     t.out,
+		engine:  vp.engine,
+		reg:     vp.reg,
+		caps:    vp.caps,
+		proxies: vp.proxies,
 		covSeen: map[string]bool{},
 		gapSeen: map[string]bool{},
 	}
-	_ = r.initBaseScope()
-	_ = caps.PrepareRun(runDir, r.base, nil, nil)
+	if err := r.initBaseScope(); err != nil {
+		vp.caps.Close()
+		return nil, nil, makeConfigRunError(err), ExitConfig
+	}
 	tlPath := filepath.Join(runDir, "timeline.jsonl")
-	tl := newTimeline(tlPath, time.Now())
-	defer tl.close()
+	tl := newTimeline(tlPath, startedAt)
+	capLog := func(name, line string) {
+		tl.add("capability_log", map[string]any{"capability": name, "line": line})
+	}
+	if err := vp.caps.PrepareRun(runDir, r.base, nil, capLog); err != nil {
+		tl.close()
+		vp.caps.Close()
+		return nil, nil, &report.RunError{Kind: "capability", Message: err.Error()}, ExitSUT
+	}
 	ls := &liveSession{
 		r:         r,
-		stepReg:   stepReg,
+		stepReg:   vp.stepReg,
+		tl:        tl,
 		state:     &SessionState{SessionID: runID, SessionDir: runDir, Timeline: tlPath},
-		startedAt: time.Now(),
+		startedAt: startedAt,
 		partLogs:  map[string][]string{},
 	}
-	ls.sc = ls.newScenarioState(tl)
-	_ = caps.BeforeScenario(ctx, ls.sc.info)
+	ls.sc = ls.newScenarioState()
+	if err := vp.caps.BeforeScenario(ctx, ls.sc.info); err != nil {
+		tl.close()
+		vp.caps.Close()
+		return nil, nil, &report.RunError{Kind: "capability", Message: err.Error()}, ExitSUT
+	}
+	cleanup := func() {
+		vp.caps.Close()
+		tl.close()
+	}
+	return ls, cleanup, nil, ExitPassed
+}
+
+func runOneShotAction(ctx context.Context, t sessionTarget, o DoOptions) int {
+	ls, cleanup, runErr, code := newOneShotSession(ctx, t, o.Version)
+	if code != ExitPassed {
+		if runErr != nil {
+			if o.AsJSON {
+				_ = encodeJSONOut(o.Stdout, map[string]any{"error": runErr, "exit_code": code})
+				return code
+			}
+			t.out.RunError(runErr, "")
+		}
+		return code
+	}
+	defer cleanup()
+
+	spec, _ := ls.r.reg.Lookup(o.Action)
+	params, err := buildDoParams(spec, o)
+	if err != nil {
+		return emitClientError(o.Stdout, o.AsJSON, "CONFIG ERROR", err.Error(), ExitConfig)
+	}
+	res := ls.execAction(ctx, DoRequest{Action: o.Action, Params: params})
+	if len(res.Saved) > 0 {
+		res.Note = "one-shot mode does not persist saved variables across commands; run `rapide up` for stateful sessions"
+	}
+	return renderExecResult(t.out, o.AsJSON, &res)
+}
+
+func runOneShotStep(ctx context.Context, t sessionTarget, o StepOptions) int {
+	ls, cleanup, runErr, code := newOneShotSession(ctx, t, o.Version)
+	if code != ExitPassed {
+		if runErr != nil {
+			if o.AsJSON {
+				_ = encodeJSONOut(o.Stdout, map[string]any{"error": runErr, "exit_code": code})
+				return code
+			}
+			t.out.RunError(runErr, "")
+		}
+		return code
+	}
+	defer cleanup()
+
 	res := ls.execStep(ctx, StepRequest{Sentence: o.Sentence, DocString: o.DocString, DocMediaType: o.DocMediaType})
-	return renderExecResult(out, o.AsJSON, &res)
+	return renderExecResult(t.out, o.AsJSON, &res)
 }
 
 // Restart restarts the SUT (or a named participant, or --all) in the active live session.
 func Restart(ctx context.Context, o RestartOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, o.AsJSON, true)
 	if code != ExitPassed {
 		return code
 	}
-	st, _, ok := activeSession(ctx, t.outBase)
-	if !ok {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  no live session is running\n  start one with: rapide up\n")
-		return ExitConfig
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	if probe.err != nil {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", probe.err.Error(), probe.exitCode)
+	}
+	if !probe.active {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", "no live session is running\nstart one with: rapide up", ExitConfig)
 	}
 	var res RestartResult
-	if err := sessionPost(ctx, st, "/restart", RestartRequest{Name: o.Name, All: o.All}, &res); err != nil {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
-		return ExitSUT
+	if err := sessionPost(ctx, probe.state, "/restart", RestartRequest{Name: o.Name, All: o.All}, &res); err != nil {
+		return emitSessionCallError(ctx, o.Stdout, o.AsJSON, err)
 	}
 	if o.AsJSON {
 		_ = encodeJSONOut(o.Stdout, res)
 		return res.ExitCode
 	}
 	if res.Error != nil {
-		t.out.RunError(res.Error, st.SessionDir)
+		t.out.RunError(res.Error, probe.state.SessionDir)
 		return res.ExitCode
 	}
 	for _, p := range res.Restarted {
 		t.out.ParticipantReady(p)
 	}
-	fmt.Fprintf(o.Stdout, "RESTARTED  %d participant%s in %s\n", len(res.Restarted), plural(len(res.Restarted)), report.Duration(res.DurationMS))
+	fmt.Fprintf(o.Stdout, "RESTARTED  %d participant%s in %s (prior observations and history cleared)\n",
+		len(res.Restarted), plural(len(res.Restarted)), report.Duration(res.DurationMS))
+	if res.ConfigStale {
+		fmt.Fprintf(o.Stdout, "  note      rapide.yaml changed since this session started; run `rapide up --replace` to reload\n")
+	}
 	return res.ExitCode
 }
 
@@ -542,19 +585,20 @@ func Restart(ctx context.Context, o RestartOptions) int {
 // without restarting the SUT.
 func Reset(ctx context.Context, o ResetOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, o.AsJSON, true)
 	if code != ExitPassed {
 		return code
 	}
-	st, _, ok := activeSession(ctx, t.outBase)
-	if !ok {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  no live session is running\n  start one with: rapide up\n")
-		return ExitConfig
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	if probe.err != nil {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", probe.err.Error(), probe.exitCode)
+	}
+	if !probe.active {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", "no live session is running\nstart one with: rapide up", ExitConfig)
 	}
 	var res ResetResult
-	if err := sessionPost(ctx, st, "/reset", map[string]any{}, &res); err != nil {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
-		return ExitSUT
+	if err := sessionPost(ctx, probe.state, "/reset", map[string]any{}, &res); err != nil {
+		return emitSessionCallError(ctx, o.Stdout, o.AsJSON, err)
 	}
 	if o.AsJSON {
 		_ = encodeJSONOut(o.Stdout, res)
@@ -571,20 +615,28 @@ func Reset(ctx context.Context, o ResetOptions) int {
 // Logs prints captured output lines from the live session's participants or capabilities.
 func Logs(ctx context.Context, o LogsOptions) int {
 	cwd, _ := os.Getwd()
-	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout)
+	t, code := resolveSessionTarget(o.ConfigPath, o.OutDir, cwd, o.Stdout, o.AsJSON, true)
 	if code != ExitPassed {
 		return code
 	}
-	st, _, ok := activeSession(ctx, t.outBase)
-	if !ok {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  no live session is running\n  start one with: rapide up\n")
-		return ExitConfig
+	probe := probeSession(ctx, t.outBase, t.cfgPath)
+	if probe.err != nil {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", probe.err.Error(), probe.exitCode)
+	}
+	if !probe.active {
+		return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", "no live session is running\nstart one with: rapide up", ExitConfig)
 	}
 	q := fmt.Sprintf("/logs?name=%s&tail=%d&all=%t", url.QueryEscape(o.Name), o.Tail, o.All)
 	var res LogsResult
-	if err := sessionGet(ctx, st, q, &res); err != nil {
-		fmt.Fprintf(o.Stdout, "SESSION ERROR\n  %v\n", err)
-		return ExitSUT
+	if err := sessionGet(ctx, probe.state, q, &res); err != nil {
+		return emitSessionCallError(ctx, o.Stdout, o.AsJSON, err)
+	}
+	if res.Error != "" {
+		exitCode := res.ExitCode
+		if exitCode == 0 {
+			exitCode = ExitConfig
+		}
+		return emitClientError(o.Stdout, o.AsJSON, "LOGS ERROR", res.Error, exitCode)
 	}
 	if o.AsJSON {
 		return encodeJSONOut(o.Stdout, res)
@@ -608,25 +660,31 @@ func Logs(ctx context.Context, o LogsOptions) int {
 type sessionTarget struct {
 	cfgPath string
 	cfg     *config.Config
+	cfgErr  error
 	outBase string
 	out     *report.Printer
 }
 
-func resolveSessionTarget(cfgFlag, outFlag, cwd string, stdout io.Writer) (sessionTarget, int) {
+func resolveSessionTarget(cfgFlag, outFlag, cwd string, stdout io.Writer, asJSON, allowPartialConfig bool) (sessionTarget, int) {
 	out := &report.Printer{W: stdout, Cwd: cwd, ProjectRoot: cwd}
 	cfgPath := cfgFlag
 	if cfgPath == "" {
 		found, err := config.Find(cwd)
 		if err != nil {
-			fmt.Fprintf(stdout, "CONFIG ERROR\n  %v\n", err)
-			return sessionTarget{out: out}, ExitConfig
+			code := emitClientError(stdout, asJSON, "CONFIG ERROR", err.Error(), ExitConfig)
+			return sessionTarget{out: out}, code
 		}
 		cfgPath = found
 	}
 	cfgAbs, _ := filepath.Abs(cfgPath)
 	cfg, err := config.Load(cfgAbs)
-	if cfg == nil {
-		out.RunError(makeConfigRunError(err), "")
+	if cfg == nil || (err != nil && !allowPartialConfig) {
+		runErr := makeConfigRunError(err)
+		if asJSON {
+			_ = encodeJSONOut(stdout, map[string]any{"error": runErr, "exit_code": ExitConfig})
+			return sessionTarget{out: out}, ExitConfig
+		}
+		out.RunError(runErr, "")
 		return sessionTarget{out: out}, ExitConfig
 	}
 	out.ProjectRoot = cfg.ProjectRoot
@@ -641,42 +699,112 @@ func resolveSessionTarget(cfgFlag, outFlag, cwd string, stdout io.Writer) (sessi
 		outBase = filepath.Join(cfg.Dir, "out")
 	}
 	outBase, _ = filepath.Abs(outBase)
-	return sessionTarget{cfgPath: cfgAbs, cfg: cfg, outBase: outBase, out: out}, ExitPassed
+	return sessionTarget{cfgPath: cfgAbs, cfg: cfg, cfgErr: err, outBase: outBase, out: out}, ExitPassed
 }
 
-func activeSession(ctx context.Context, outBase string) (*SessionState, *SessionStatus, bool) {
+type sessionProbe struct {
+	active   bool
+	state    *SessionState
+	status   *SessionStatus
+	err      error
+	exitCode int
+}
+
+// probeSession checks whether a live session daemon is running for targetCfgAbs.
+// It NEVER deletes session.json while the recorded PID is still alive.
+func probeSession(ctx context.Context, outBase, targetCfgAbs string) sessionProbe {
 	st, err := readSessionState(outBase)
 	if err != nil {
-		return nil, nil, false
+		return sessionProbe{}
 	}
 	if !sut.ProcessAlive(st.PID) {
 		_ = os.Remove(filepath.Join(outBase, sessionStateFile))
-		return nil, nil, false
+		return sessionProbe{}
+	}
+	if targetCfgAbs != "" && st.Config != "" && st.Config != targetCfgAbs {
+		return sessionProbe{
+			state:    st,
+			err:      fmt.Errorf("another project's live session (pid %d, config %s) is using %s; pass a separate --out", st.PID, st.Config, outBase),
+			exitCode: ExitConfig,
+		}
 	}
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var status SessionStatus
 	if err := sessionGet(qctx, st, "/status", &status); err != nil {
-		_ = os.Remove(filepath.Join(outBase, sessionStateFile))
-		return nil, nil, false
+		if ctx.Err() != nil {
+			return sessionProbe{state: st, err: ctx.Err(), exitCode: ExitInterrupted}
+		}
+		if !sut.ProcessAlive(st.PID) {
+			_ = os.Remove(filepath.Join(outBase, sessionStateFile))
+			return sessionProbe{}
+		}
+		return sessionProbe{
+			state:    st,
+			err:      fmt.Errorf("live session %s (pid %d) is busy or unreachable: %w (run `rapide down` to stop it)", st.SessionID, st.PID, err),
+			exitCode: ExitSUT,
+		}
 	}
-	return st, &status, true
+	return sessionProbe{active: true, state: st, status: &status}
 }
 
 func shutdownSession(ctx context.Context, st *SessionState, outBase string) error {
 	var ack map[string]any
-	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	_ = sessionPost(sctx, st, "/shutdown", map[string]any{}, &ack)
-	deadline := time.Now().Add(8 * time.Second)
+
+	// In-process sessions (tests) share os.Getpid(); wait for cleanup to remove session.json.
+	if st.PID == os.Getpid() {
+		if waitStateRemoved(outBase, st.SessionID, 5*time.Second) {
+			return nil
+		}
+		return fmt.Errorf("in-process session %s did not finish shutdown", st.SessionID)
+	}
+	if waitPIDExit(st.PID, 5*time.Second) {
+		removeOwnedStateFile(outBase, st.SessionID)
+		return nil
+	}
+	sut.SignalPID(st.PID, false)
+	if waitPIDExit(st.PID, 3*time.Second) {
+		removeOwnedStateFile(outBase, st.SessionID)
+		return nil
+	}
+	sut.SignalPID(st.PID, true)
+	if waitPIDExit(st.PID, 2*time.Second) {
+		removeOwnedStateFile(outBase, st.SessionID)
+		return nil
+	}
+	return fmt.Errorf("live session %s (pid %d) did not exit after SIGKILL", st.SessionID, st.PID)
+}
+
+func waitStateRemoved(outBase, sessionID string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if !sut.ProcessAlive(st.PID) {
-			break
+		cur, err := readSessionState(outBase)
+		if err != nil || cur.SessionID != sessionID {
+			return true
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return false
+}
+
+func waitPIDExit(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !sut.ProcessAlive(pid) {
+			return true
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	_ = os.Remove(filepath.Join(outBase, sessionStateFile))
-	return nil
+	return !sut.ProcessAlive(pid)
+}
+
+func removeOwnedStateFile(outBase, sessionID string) {
+	if cur, err := readSessionState(outBase); err == nil && cur.SessionID == sessionID {
+		_ = os.Remove(filepath.Join(outBase, sessionStateFile))
+	}
 }
 
 func sessionGet(ctx context.Context, st *SessionState, path string, out any) error {
@@ -694,7 +822,9 @@ func sessionGet(ctx context.Context, st *SessionState, path string, out any) err
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("session %s returned %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	dec := json.NewDecoder(resp.Body)
+	dec.UseNumber()
+	return dec.Decode(out)
 }
 
 func sessionPost(ctx context.Context, st *SessionState, path string, payload, out any) error {
@@ -717,19 +847,40 @@ func sessionPost(ctx context.Context, st *SessionState, path string, payload, ou
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("session %s returned %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	dec := json.NewDecoder(resp.Body)
+	dec.UseNumber()
+	return dec.Decode(out)
+}
+
+func emitSessionCallError(ctx context.Context, w io.Writer, asJSON bool, err error) int {
+	if ctx.Err() != nil {
+		return emitClientError(w, asJSON, "INTERRUPTED", ctx.Err().Error(), ExitInterrupted)
+	}
+	return emitClientError(w, asJSON, "SESSION ERROR", err.Error(), ExitSUT)
+}
+
+func emitClientError(w io.Writer, asJSON bool, heading, msg string, code int) int {
+	if asJSON {
+		_ = encodeJSONOut(w, map[string]any{"error": msg, "exit_code": code})
+		return code
+	}
+	fmt.Fprintf(w, "%s\n", heading)
+	for line := range strings.SplitSeq(strings.TrimRight(msg, "\n"), "\n") {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
+	return code
 }
 
 func buildDoParams(spec *actions.Spec, o DoOptions) (map[string]any, error) {
 	params := map[string]any{}
 	if o.ParamsJSON != "" {
-		v, err := actions.DecodeJSON([]byte(o.ParamsJSON))
+		v, err := decodeJSONOrYAML(o.ParamsJSON)
 		if err != nil {
-			return nil, fmt.Errorf("--params: invalid JSON: %w", err)
+			return nil, fmt.Errorf("--params: invalid JSON/YAML: %w", err)
 		}
 		m, ok := v.(map[string]any)
 		if !ok {
-			return nil, errors.New("--params must be a JSON object")
+			return nil, errors.New("--params must be an object")
 		}
 		maps.Copy(params, m)
 	}
@@ -794,9 +945,9 @@ func parseCLIParamValue(name, raw, typ string) (any, error) {
 		if strings.HasPrefix(trimmed, "{{") && strings.HasSuffix(trimmed, "}}") {
 			return raw, nil
 		}
-		v, err := actions.DecodeJSON([]byte(trimmed))
+		v, err := decodeJSONOrYAML(trimmed)
 		if err != nil {
-			return nil, fmt.Errorf("%s: invalid JSON: %w", name, err)
+			return nil, fmt.Errorf("%s: invalid JSON/YAML: %w", name, err)
 		}
 		return v, nil
 	}
@@ -841,7 +992,7 @@ func parseAnyCLIValue(raw string) (any, error) {
 		return raw, nil
 	}
 	if !strings.HasPrefix(trimmed, "{{") && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
-		return actions.DecodeJSON([]byte(trimmed))
+		return decodeJSONOrYAML(trimmed)
 	}
 	if expr.HasTemplate(raw) {
 		return raw, nil
@@ -858,6 +1009,40 @@ func parseAnyCLIValue(raw string) (any, error) {
 		return f, nil
 	}
 	return raw, nil
+}
+
+// decodeJSONOrYAML parses strict JSON first (preserving int64 precision) and
+// falls back to YAML flow/mapping syntax (e.g. `{status: 200}`).
+func decodeJSONOrYAML(raw string) (any, error) {
+	if v, err := actions.DecodeJSON([]byte(raw)); err == nil {
+		return v, nil
+	}
+	var v any
+	if err := yaml.Unmarshal([]byte(raw), &v); err != nil {
+		return nil, err
+	}
+	return normalizeYAMLNumbers(v), nil
+}
+
+func normalizeYAMLNumbers(v any) any {
+	switch x := v.(type) {
+	case int:
+		return int64(x)
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizeYAMLNumbers(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeYAMLNumbers(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func renderExecResult(out *report.Printer, asJSON bool, res *ExecResult) int {
@@ -931,7 +1116,7 @@ func renderExecResult(out *report.Printer, asJSON bool, res *ExecResult) int {
 
 func renderObsAndMeta(out *report.Printer, row func(string, string), res *ExecResult) {
 	if res.Obs != nil {
-		if data, err := json.MarshalIndent(redactObsForDisplay(res.Obs), "", "  "); err == nil {
+		if data, err := json.MarshalIndent(redactValueForOutput(res.Obs), "", "  "); err == nil {
 			row("observed", match.Truncate(string(data), 4000))
 		}
 	}
@@ -946,9 +1131,12 @@ func renderObsAndMeta(out *report.Printer, row func(string, string), res *ExecRe
 		sort.Strings(keys)
 		parts := make([]string, 0, len(keys))
 		for _, k := range keys {
-			parts = append(parts, fmt.Sprintf("%s = %s", k, match.Format(res.Saved[k])))
+			parts = append(parts, fmt.Sprintf("%s = %s", k, match.Format(redactValueForOutput(res.Saved[k]))))
 		}
 		row("saved", strings.Join(parts, "\n"))
+	}
+	if res.Note != "" {
+		row("note", res.Note)
 	}
 	renderMeta(out, row, res, false)
 }
@@ -1008,41 +1196,4 @@ func encodeJSONOut(w io.Writer, v any) int {
 		return ExitConfig
 	}
 	return ExitPassed
-}
-
-func redactObsForDisplay(v any) any {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return v
-	}
-	out := make(map[string]any, len(m))
-	for k, val := range m {
-		if k == "headers" || k == "request_headers" || k == "response_headers" {
-			if hm, isMap := val.(map[string]any); isMap {
-				red := make(map[string]any, len(hm))
-				for hk, hv := range hm {
-					if isSensitiveHeaderName(hk) {
-						if s, isStr := hv.(string); isStr {
-							red[hk] = actions.Redact(s)
-							continue
-						}
-					}
-					red[hk] = hv
-				}
-				out[k] = red
-				continue
-			}
-		}
-		out[k] = val
-	}
-	return out
-}
-
-func isSensitiveHeaderName(name string) bool {
-	switch strings.ToLower(name) {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "api-key":
-		return true
-	default:
-		return false
-	}
 }

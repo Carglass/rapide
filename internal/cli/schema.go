@@ -92,7 +92,7 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
   rapide actions                                          # list every action and its typed parameters
   rapide up                                               # start participants, proxies, and capabilities in a live session
   rapide do http.request method=POST path=/orders \
-    bearer='{{ vars.token }}' json='{"sku":"book","qty":1}' \
+    bearer='{{ vars.token }}' json='{"customer":"Ada","sku":"book","qty":2}' \
     --save 'order={{ response.body }}'                    # OBSERVED (no --expect)
   rapide do http.request path='/orders/{{ order.id }}' \
     bearer='{{ vars.token }}' \
@@ -233,4 +233,22 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
 
   3. method: "reset", params: { "scenario": {...} }   // sent before each scenario for lifecycle: "run"
   4. method: "shutdown", params: {}                    // best-effort before closing stdin
+
+## Minimal Node/TypeScript capability skeleton (~20 lines, zero dependencies)
+  import * as readline from "node:readline";
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on("line", async (line) => {
+    if (!line.trim()) return;
+    const req = JSON.parse(line);
+    const reply = (result: unknown) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) + "\n");
+    if (req.method === "manifest") {
+      return reply({
+        protocol_version: 1, name: "demo", lifecycle: "oneshot",
+        actions: [{ name: "demo.ping", params: { msg: { type: "string", required: true } }, returns: "{ echo: string }" }],
+      });
+    }
+    if (req.method === "invoke") return reply({ observation: { echo: req.params.params.msg } });
+    if (req.method === "shutdown") { reply({}); process.exit(0); }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "method not found" } }) + "\n");
+  });
 `

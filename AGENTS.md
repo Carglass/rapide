@@ -25,4 +25,4 @@ Enforce rules at the strongest layer possible, from bottom to top:
 3. **Tests** — prove every kernel behaviour against [fakesut](fakesut/main.go) with a failure case (bug switch or e2e test) and golden output (`make golden`).
 4. **Prose** — add a line here only when no check above can catch it, and delete the line once one can.
 
-Run `make verify` (pinned via [mise.toml](mise.toml); `mise trust && mise install` once per checkout, `make fix` for autofixes). Fix causes, never suppress checks.
+Run `make verify` (`make fix` for autofixes). Fix causes, never suppress checks.

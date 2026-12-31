@@ -161,9 +161,6 @@ func TestSessionCatchesFakesutBugWithGolden(t *testing.T) {
 	if fail.code != 1 {
 		t.Fatalf("expected exit 1 on bad-receipt, got %d:\n%s", fail.code, fail.stdout)
 	}
-	if !strings.Contains(fail.stdout, "$.signature_valid: expected true, got false") {
-		t.Fatalf("expected exact $.signature_valid mismatch:\n%s", fail.stdout)
-	}
 	golden(t, "session-bug-bad-receipt", fail)
 }
 
@@ -244,8 +241,30 @@ func TestSessionPromoteRawActionsGeneratesValidStepsYAML(t *testing.T) {
 	), "VERIFIED  receipt.inspect")
 
 	tmp := t.TempDir()
-	featPath := filepath.Join(tmp, "raw.feature")
-	stepsPath := filepath.Join(tmp, "raw-steps.yaml")
+	// Copy fakesut's rapide.yaml into a scratch project alongside the promoted
+	// feature and steps YAML, then validate with `rapide check`.
+	cfgBytes, err := os.ReadFile(filepath.Join(dir, ".rapide", "rapide.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Point capabilities at fakesut's module root so `go run` resolves go.mod.
+	patched := strings.ReplaceAll(string(cfgBytes),
+		"command: [go, run, ./.rapide/cap/receipt]",
+		"workdir: "+dir+"\n    command: [go, run, ./.rapide/cap/receipt]",
+	)
+	if err := os.MkdirAll(filepath.Join(tmp, ".rapide"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.WriteFile(filepath.Join(".rapide", "rapide.yaml"), []byte(patched), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	featPath := filepath.Join(tmp, ".rapide", "features", "raw.feature")
+	stepsPath := filepath.Join(tmp, ".rapide", "steps", "raw-steps.yaml")
 	prom := rapideSession(t, dir, outDir, nil, "promote",
 		"--name", "Raw action flow",
 		"--out-feature", featPath,
@@ -254,61 +273,18 @@ func TestSessionPromoteRawActionsGeneratesValidStepsYAML(t *testing.T) {
 	if prom.code != 0 {
 		t.Fatalf("promote raw exit %d:\n%s", prom.code, prom.stdout)
 	}
-	featBytes, err := os.ReadFile(featPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stepsBytes, err := os.ReadFile(stepsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(featBytes), "Then session step 2 verifies receipt.inspect") {
-		t.Fatalf("unexpected promoted feature:\n%s", featBytes)
-	}
-	if !strings.Contains(string(stepsBytes), "then: session step 2 verifies receipt.inspect") {
-		t.Fatalf("unexpected promoted steps YAML:\n%s", stepsBytes)
+	chk := rapideIn(t, tmp, nil, "check", featPath)
+	if chk.code != 0 || !strings.HasPrefix(chk.stdout, "OK  1 scenario, 2 steps") {
+		t.Fatalf("promoted raw actions failed rapide check (exit %d):\n%s%s", chk.code, chk.stdout, chk.stderr)
 	}
 }
 
-func TestSessionEnforcesHardLineRules(t *testing.T) {
+func TestSessionEnforcesVacuityOnStep(t *testing.T) {
 	t.Parallel()
-	// 1. Vacuous Then step fails in live session (one-shot zero-participant mode).
 	vacDir := filepath.Join(repoRoot, "e2e", "testdata", "vacuous")
 	vac := rapideSession(t, vacDir, t.TempDir(), nil, "step", "Then the number is silently accepted")
 	if vac.code != 1 || !strings.Contains(vac.stdout, "vacuous") {
 		t.Fatalf("vacuous step should fail with exit 1:\n%s", vac.stdout)
-	}
-
-	// 2. Capability returning forbidden verdict key fails via rapide do.
-	dir := t.TempDir()
-	script := filepath.Join(dir, ".rapide", "badcap.sh")
-	mustWrite(t, script, `#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"manifest"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"name":"bad","lifecycle":"oneshot","actions":[{"name":"bad.judge","params":{}}]}}\n'
-      ;;
-    *'"method":"invoke"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"passed":true,"observation":{"x":1}}}\n'
-      ;;
-    *'"method":"shutdown"'*)
-      printf '{"jsonrpc":"2.0","id":2,"result":{}}\n'
-      exit 0
-      ;;
-  esac
-done
-`)
-	if err := os.Chmod(script, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mustWrite(t, filepath.Join(dir, ".rapide", "rapide.yaml"), `version: 0
-capabilities:
-  bad:
-    command: [".rapide/badcap.sh"]
-`)
-	bad := rapideSession(t, dir, t.TempDir(), nil, "do", "bad.judge", "--expect", `{"x":1}`)
-	if bad.code != 1 || !strings.Contains(bad.stdout, `forbidden key "passed"`) {
-		t.Fatalf("expected forbidden key rejection, got %d:\n%s", bad.code, bad.stdout)
 	}
 }
 

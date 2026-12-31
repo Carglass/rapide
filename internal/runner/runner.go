@@ -512,8 +512,7 @@ func (r *run) startParticipant(ctx context.Context, spec *config.Participant) (*
 
 	info := map[string]any{"url": urlStr, "port": int64(port), "host": "127.0.0.1", "dir": dir}
 	r.participantsScope[spec.Name] = info
-	current, _ := r.base["sut"].(map[string]any)
-	if spec.Name == "sut" || (spec.Role == "sut" && len(current) == 0) {
+	if r.isPrimarySUT(spec) {
 		r.base["sut"] = info
 	}
 

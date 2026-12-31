@@ -327,6 +327,7 @@ func promoteCmd(args []string, stdout, stderr io.Writer) int {
 	name := fs.String("name", "", "Gherkin Scenario title")
 	outFeature := fs.String("out-feature", "", "write the generated .feature file to this path")
 	outSteps := fs.String("out-steps", "", "write any generated custom step definitions YAML to this path")
+	force := fs.Bool("force", false, "overwrite existing --out-feature / --out-steps files")
 	if err := fs.Parse(interleave(args)); err != nil {
 		return runner.ExitConfig
 	}
@@ -339,6 +340,7 @@ func promoteCmd(args []string, stdout, stderr io.Writer) int {
 		Name:        *name,
 		OutFeature:  *outFeature,
 		OutSteps:    *outSteps,
+		Force:       *force,
 		Stdout:      stdout,
 	})
 }
@@ -442,13 +444,17 @@ func interleave(args []string) []string {
 		"--json": true, "-json": true,
 		"--all": true, "-all": true,
 		"--replace": true, "-replace": true,
+		"--force": true, "-force": true,
 		"-h": true, "--help": true,
 	}
 	var flags, positional []string
+	var afterSep []string
+	hasSep := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			positional = append(positional, args[i+1:]...)
+			hasSep = true
+			afterSep = append(afterSep, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(a, "-") {
@@ -461,7 +467,14 @@ func interleave(args []string) []string {
 		}
 		positional = append(positional, a)
 	}
-	return append(flags, positional...)
+	out := make([]string, 0, len(flags)+len(positional)+len(afterSep)+1)
+	out = append(out, flags...)
+	out = append(out, positional...)
+	if hasSep {
+		out = append(out, "--")
+		out = append(out, afterSep...)
+	}
+	return out
 }
 
 func listSteps(args []string, stdout, stderr io.Writer) int {
