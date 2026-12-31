@@ -1,0 +1,33 @@
+rapide <version> · .rapide/rapide.yaml · 12 scenarios · seed 1
+webhook_sink go run ./.rapide/mock/webhook → http://127.0.0.1:<port> ready in <time>
+sut       go run . → http://127.0.0.1:<port> ready in <time>
+
+PASS  Access › Orders need a signed-in customer (<time>)
+PASS  Built-in steps › The health endpoint answers (<time>)
+PASS  Built-in steps › Matchers check the shape of a response (<time>)
+FAIL  Malleable capabilities and recording proxies › A signed binary order receipt is decoded and verified (<time>)
+PASS  Malleable capabilities and recording proxies › Order confirmation delivers a recorded outbound webhook (<time>)
+PASS  Malleable capabilities and recording proxies › A cancelled order emits no confirmation webhook (<time>)
+PASS  Orders › A new order is pending with its total (<time>)
+PASS  Orders › An order is confirmed shortly after it is placed (<time>)
+PASS  Orders › A cancelled order cannot be cancelled again (<time>)
+PASS  Orders › Orders are listed per customer (<time>)
+PASS  Orders › Invalid orders are rejected (example on line 32) (<time>)
+PASS  Orders › Invalid orders are rejected (example on line 33) (<time>)
+
+FAIL  Malleable capabilities and recording proxies › A signed binary order receipt is decoded and verified
+  scenario  .rapide/features/malleable.feature:6
+  step      Then the signed receipt of "Ada" verifies for a total of 2400  (.rapide/features/malleable.feature:8)
+  defined   .rapide/rapide.yaml:151  the signed receipt of {string} verifies for a total of {int}
+  action    receipt.inspect  (.rapide/rapide.yaml:154)
+  assertion observation did not match
+            $.signature_valid: expected true, got false
+  expected  5b238515223c9a0a
+  receipt   RECEIPT|v1|ord-2|Ada-2qcqwrkt|2400|pending|0000000000000000
+  artifacts <out>/<run>/scenarios/04-malleable-capabilities-and-recording-proxies-a-signed-binary/artifacts/01-ord-2-receipt.bin
+  sut log   (no output while this scenario ran)
+  timeline  <out>/<run>/scenarios/04-malleable-capabilities-and-recording-proxies-a-signed-binary/timeline.jsonl
+
+11 passed, 1 failed (12 scenarios) in <time>
+report    <out>/<run>/report.json
+rerun     rapide run --seed 1 .rapide/features/malleable.feature:6

@@ -1,9 +1,13 @@
-rapide <version> · .rapide/rapide.yaml · 9 scenarios · seed 1
+rapide <version> · .rapide/rapide.yaml · 12 scenarios · seed 1
+webhook_sink go run ./.rapide/mock/webhook → http://127.0.0.1:<port> ready in <time>
 sut       go run . → http://127.0.0.1:<port> ready in <time>
 
 FAIL  Access › Orders need a signed-in customer (<time>)
 PASS  Built-in steps › The health endpoint answers (<time>)
 PASS  Built-in steps › Matchers check the shape of a response (<time>)
+PASS  Malleable capabilities and recording proxies › A signed binary order receipt is decoded and verified (<time>)
+PASS  Malleable capabilities and recording proxies › Order confirmation delivers a recorded outbound webhook (<time>)
+PASS  Malleable capabilities and recording proxies › A cancelled order emits no confirmation webhook (<time>)
 PASS  Orders › A new order is pending with its total (<time>)
 PASS  Orders › An order is confirmed shortly after it is placed (<time>)
 PASS  Orders › A cancelled order cannot be cancelled again (<time>)
@@ -14,8 +18,8 @@ PASS  Orders › Invalid orders are rejected (example on line 33) (<time>)
 FAIL  Access › Orders need a signed-in customer
   scenario  .rapide/features/access.feature:3
   step      Then the request is refused as unauthorized  (.rapide/features/access.feature:5)
-  defined   .rapide/rapide.yaml:97  the request is refused as unauthorized
-  action    expect.response  (.rapide/rapide.yaml:99)
+  defined   .rapide/rapide.yaml:142  the request is refused as unauthorized
+  action    expect.response  (.rapide/rapide.yaml:144)
   assertion response did not match
             $.status: expected 401, got 201
   request   POST http://127.0.0.1:<port>/orders  {"customer":"anonymous-es1fgy62","qty":1,"sku":"pen"}
@@ -23,6 +27,6 @@ FAIL  Access › Orders need a signed-in customer
   sut log   (no output while this scenario ran)
   timeline  <out>/<run>/scenarios/01-access-orders-need-a-signed-in-customer/timeline.jsonl
 
-8 passed, 1 failed (9 scenarios) in <time>
+11 passed, 1 failed (12 scenarios) in <time>
 report    <out>/<run>/report.json
 rerun     rapide run --seed 1 .rapide/features/access.feature:3

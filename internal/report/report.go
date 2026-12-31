@@ -1,5 +1,6 @@
 // Package report holds the results of a run and writes them as report.json,
-// junit.xml and terminal output.
+// junit.xml and terminal output. It is protocol-agnostic: capabilities attach
+// structured evidence items rather than protocol-specific types.
 package report
 
 import (
@@ -10,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Carglass/rapide/internal/actions"
 	"github.com/Carglass/rapide/internal/match"
 )
 
@@ -19,49 +19,98 @@ const (
 	Passed  = "passed"
 	Failed  = "failed"
 	Skipped = "skipped"
-	Errored = "error" // the run could not start: configuration, undefined steps, SUT start
+	Errored = "error" // the run could not start: configuration, undefined steps, participant start
 )
 
 // Report is the result of a run. report.json is this struct.
 type Report struct {
-	Version    string      `json:"rapide_version"`
-	RunID      string      `json:"run_id"`
-	Seed       int64       `json:"seed"`
-	StartedAt  time.Time   `json:"started_at"`
-	DurationMS int64       `json:"duration_ms"`
-	Status     string      `json:"status"`
-	Config     string      `json:"config"`
-	Summary    Summary     `json:"summary"`
-	SUT        *SUT        `json:"sut,omitempty"`
-	Error      *RunError   `json:"error,omitempty"`
-	Scenarios  []*Scenario `json:"scenarios"`
+	Version      string          `json:"rapide_version"`
+	RunID        string          `json:"run_id"`
+	Seed         int64           `json:"seed"`
+	StartedAt    time.Time       `json:"started_at"`
+	DurationMS   int64           `json:"duration_ms"`
+	Status       string          `json:"status"`
+	Config       string          `json:"config"`
+	Provenance   *Provenance     `json:"provenance,omitempty"`
+	Summary      Summary         `json:"summary"`
+	SUT          *SUT            `json:"sut,omitempty"`
+	Participants []*Participant  `json:"participants,omitempty"`
+	EvidenceGaps []string        `json:"evidence_gaps,omitempty"`
+	Coverage     []CoveragePoint `json:"coverage,omitempty"`
+	Error        *RunError       `json:"error,omitempty"`
+	Scenarios    []*Scenario     `json:"scenarios"`
 }
 
-// Summary counts scenarios by status.
+// Provenance hashes the verifier definition so CI and reviewers can detect
+// verifier changes separately from SUT changes.
+type Provenance struct {
+	VerifierHash string                          `json:"verifier_hash"`
+	ConfigHash   string                          `json:"config_hash"`
+	Files        map[string]string               `json:"files,omitempty"`
+	Capabilities map[string]CapabilityProvenance `json:"capabilities,omitempty"`
+}
+
+// CapabilityProvenance records the identity of one project capability.
+type CapabilityProvenance struct {
+	Command      []string `json:"command"`
+	Lifecycle    string   `json:"lifecycle"`
+	ManifestHash string   `json:"manifest_hash"`
+	ScriptHash   string   `json:"script_hash,omitempty"`
+}
+
+// Summary counts scenarios by status and total evaluated assertions.
 type Summary struct {
-	Scenarios int `json:"scenarios"`
-	Passed    int `json:"passed"`
-	Failed    int `json:"failed"`
-	Skipped   int `json:"skipped"`
+	Scenarios  int `json:"scenarios"`
+	Passed     int `json:"passed"`
+	Failed     int `json:"failed"`
+	Skipped    int `json:"skipped"`
+	Assertions int `json:"assertions"`
 }
 
-// SUT describes the system under test as it ran.
+// SUT describes the primary system under test as it ran.
 type SUT struct {
 	Command  []string `json:"command"`
 	Dir      string   `json:"dir"`
-	URL      string   `json:"url"`
+	URL      string   `json:"url,omitempty"`
 	ReadyMS  int64    `json:"ready_ms"`
 	Log      string   `json:"log"`
 	ExitCode *int     `json:"exit_code,omitempty"` // set when it stopped on its own
 }
 
+// Participant describes any managed process supervised by the run.
+type Participant struct {
+	Name     string   `json:"name"`
+	Role     string   `json:"role"` // sut or service
+	Command  []string `json:"command"`
+	Dir      string   `json:"dir"`
+	URL      string   `json:"url,omitempty"`
+	Port     int      `json:"port,omitempty"`
+	ReadyMS  int64    `json:"ready_ms"`
+	Log      string   `json:"log"`
+	ExitCode *int     `json:"exit_code,omitempty"`
+}
+
+// EvidenceItem is one protocol-agnostic diagnostic key/value pair attached to
+// a failed step (e.g. request/response, command/exit_code, query/rows).
+type EvidenceItem struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// CoveragePoint records an observed surface (e.g. HTTP route, CLI check, event).
+type CoveragePoint struct {
+	Surface string `json:"surface"`
+	ID      string `json:"id"`
+}
+
 // RunError explains why a run could not start.
 type RunError struct {
-	Kind     string     `json:"kind"` // config, undefined, sut
-	Message  string     `json:"message"`
-	Problems []*Problem `json:"problems,omitempty"`
-	Command  string     `json:"command,omitempty"` // the SUT command, for kind sut
-	SUTLog   []string   `json:"sut_log,omitempty"`
+	Kind        string     `json:"kind"` // config, undefined, sut, participant, capability
+	Participant string     `json:"participant,omitempty"`
+	Message     string     `json:"message"`
+	Problems    []*Problem `json:"problems,omitempty"`
+	Command     string     `json:"command,omitempty"`
+	SUTLog      []string   `json:"sut_log,omitempty"`
 }
 
 // Problem is one undefined or ambiguous step, or one configuration error.
@@ -84,7 +133,10 @@ type Scenario struct {
 	Tags       []string `json:"tags,omitempty"`
 	Status     string   `json:"status"`
 	DurationMS int64    `json:"duration_ms"`
+	Assertions int      `json:"assertions"`
 	Timeline   string   `json:"timeline"`
+	Artifacts  []string `json:"artifacts,omitempty"`
+	Gaps       []string `json:"gaps,omitempty"`
 	Steps      []*Step  `json:"steps"`
 	// SUTLog holds the SUT output lines printed while the scenario ran.
 	SUTLog []string `json:"sut_log,omitempty"`
@@ -97,6 +149,7 @@ type Step struct {
 	Line       int        `json:"line"`
 	Status     string     `json:"status"`
 	DurationMS int64      `json:"duration_ms"`
+	Assertions int        `json:"assertions"`
 	Pattern    string     `json:"pattern,omitempty"`
 	Definition string     `json:"definition,omitempty"` // file:line of the step definition
 	Error      *StepError `json:"error,omitempty"`
@@ -104,20 +157,22 @@ type Step struct {
 
 // StepError explains why a step failed.
 type StepError struct {
-	// Kind is "assertion" when the SUT did not behave as expected, and
-	// "error" when the step itself could not run (bad expression, I/O...).
-	Kind         string            `json:"kind"`
-	Message      string            `json:"message"`
-	Action       string            `json:"action,omitempty"`
-	ActionSource string            `json:"action_source,omitempty"`
-	Mismatches   []match.Mismatch  `json:"mismatches,omitempty"`
-	Exchange     *actions.Exchange `json:"exchange,omitempty"`
+	// Kind is "assertion" when an expectation did not match, "vacuous" when a
+	// Then step or scenario checked nothing, and "error" when the step itself
+	// could not run (bad expression, I/O, capability protocol error...).
+	Kind         string           `json:"kind"`
+	Message      string           `json:"message"`
+	Action       string           `json:"action,omitempty"`
+	ActionSource string           `json:"action_source,omitempty"`
+	Mismatches   []match.Mismatch `json:"mismatches,omitempty"`
+	Evidence     []EvidenceItem   `json:"evidence,omitempty"`
 }
 
 // Count fills the summary from the scenarios.
 func (r *Report) Count() {
 	r.Summary = Summary{Scenarios: len(r.Scenarios)}
 	for _, s := range r.Scenarios {
+		r.Summary.Assertions += s.Assertions
 		switch s.Status {
 		case Passed:
 			r.Summary.Passed++
@@ -170,7 +225,7 @@ type junitSuite struct {
 type junitCase struct {
 	Name      string        `xml:"name,attr"`
 	Classname string        `xml:"classname,attr"`
-	File      string        `xml:"file,attr"`
+	File      string        `json:"-" xml:"file,attr"`
 	Line      int           `xml:"line,attr"`
 	Time      string        `xml:"time,attr"`
 	Failure   *junitFailure `xml:"failure,omitempty"`

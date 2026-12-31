@@ -1,0 +1,13 @@
+rapide <version> · .rapide/rapide.yaml · 1 scenario · seed 1
+FAIL  Vacuity check › A Then step that evaluates no expectation fails (<time>)
+
+FAIL  Vacuity check › A Then step that evaluates no expectation fails
+  scenario  .rapide/features/vacuous.feature:3
+  step      Then the number is silently accepted  (.rapide/features/vacuous.feature:5)
+  defined   .rapide/rapide.yaml:9  the number is silently accepted
+  vacuous   vacuous Then step: evaluated 0 expectations (add expect:, expect.value, expect.last, or expect.response)
+  timeline  <out>/<run>/scenarios/01-vacuity-check-a-then-step-that-evaluates-no-expectation-fail/timeline.jsonl
+
+0 passed, 1 failed (1 scenario) in <time>
+report    <out>/<run>/report.json
+rerun     rapide run --seed 1 .rapide/features/vacuous.feature:3

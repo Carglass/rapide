@@ -2,13 +2,17 @@
 // scenarios against. Each bug switch breaks one behaviour, so the tests can
 // prove that rapide catches it and explains it.
 //
-//	PORT              port to listen on (default 8080)
-//	FAKESUT_TOKEN     bearer token clients must send (default "secret")
-//	FAKESUT_BUGS      comma-separated bug switches, see the bugs map
-//	FAKESUT_CONFIRM   delay before an order is confirmed (default 300ms)
+//	PORT                 port to listen on (default 8080)
+//	FAKESUT_TOKEN        bearer token clients must send (default "secret")
+//	FAKESUT_BUGS         comma-separated bug switches, see the bugs map
+//	FAKESUT_CONFIRM      delay before an order is confirmed (default 300ms)
+//	FAKESUT_WEBHOOK_URL  optional URL notified when an order is confirmed
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -26,6 +30,8 @@ var bugs = map[string]string{
 	"never-confirm": "orders stay pending",
 	"cancel-twice":  "cancelling a cancelled order succeeds",
 	"skip-auth":     "requests without a token are accepted",
+	"bad-receipt":   "signed order receipts carry an invalid signature",
+	"skip-webhook":  "order confirmation does not send the outbound webhook",
 	"crash":         "the process exits before listening",
 }
 
@@ -41,9 +47,10 @@ type order struct {
 }
 
 type server struct {
-	token   string
-	bugs    map[string]bool
-	confirm time.Duration
+	token      string
+	webhookURL string
+	bugs       map[string]bool
+	confirm    time.Duration
 
 	mu     sync.Mutex
 	next   int
@@ -53,7 +60,12 @@ type server struct {
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("fakesut: ")
-	s := &server{token: env("FAKESUT_TOKEN", "secret"), bugs: map[string]bool{}, orders: map[string]*order{}}
+	s := &server{
+		token:      env("FAKESUT_TOKEN", "secret"),
+		webhookURL: os.Getenv("FAKESUT_WEBHOOK_URL"),
+		bugs:       map[string]bool{},
+		orders:     map[string]*order{},
+	}
 	for _, b := range strings.Split(os.Getenv("FAKESUT_BUGS"), ",") {
 		if b = strings.TrimSpace(b); b == "" {
 			continue
@@ -80,6 +92,7 @@ func main() {
 	mux.HandleFunc("POST /orders", s.auth(s.create))
 	mux.HandleFunc("GET /orders", s.auth(s.list))
 	mux.HandleFunc("GET /orders/{id}", s.auth(s.get))
+	mux.HandleFunc("GET /orders/{id}/receipt", s.auth(s.receipt))
 	mux.HandleFunc("POST /orders/{id}/cancel", s.auth(s.cancel))
 
 	addr := "127.0.0.1:" + env("PORT", "8080")
@@ -130,12 +143,19 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	created := *o
 	s.mu.Unlock()
 
+	traceparent := r.Header.Get("Traceparent")
 	if !s.bugs["never-confirm"] {
 		time.AfterFunc(s.confirm, func() {
 			s.mu.Lock()
-			defer s.mu.Unlock()
+			confirmed := false
 			if o.Status == "pending" {
 				o.Status = "confirmed"
+				confirmed = true
+			}
+			snap := *o
+			s.mu.Unlock()
+			if confirmed && s.webhookURL != "" && !s.bugs["skip-webhook"] {
+				s.sendWebhook(snap, traceparent)
 			}
 		})
 	}
@@ -144,6 +164,28 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	reply(w, status, created)
+}
+
+func (s *server) sendWebhook(o order, traceparent string) {
+	payload, _ := json.Marshal(map[string]any{
+		"event":    "order.confirmed",
+		"order_id": o.ID,
+		"customer": o.Customer,
+		"total":    o.Total,
+	})
+	req, err := http.NewRequest(http.MethodPost, s.webhookURL, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if traceparent != "" {
+		req.Header.Set("Traceparent", traceparent)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
 }
 
 func (s *server) get(w http.ResponseWriter, r *http.Request) {
@@ -159,6 +201,31 @@ func (s *server) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, http.StatusOK, snapshot)
+}
+
+// receipt returns a custom pipe-delimited signed receipt (application/octet-stream)
+// that a project-local capability decodes and verifies into a structured observation.
+func (s *server) receipt(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	o, ok := s.orders[r.PathValue("id")]
+	var snap order
+	if ok {
+		snap = *o
+	}
+	s.mu.Unlock()
+	if !ok {
+		reply(w, http.StatusNotFound, map[string]any{"error": "no such order"})
+		return
+	}
+	payload := fmt.Sprintf("v1|%s|%s|%d|%s", snap.ID, snap.Customer, snap.Total, snap.Status)
+	sum := sha256.Sum256([]byte(s.token + ":" + payload))
+	sig := hex.EncodeToString(sum[:8])
+	if s.bugs["bad-receipt"] {
+		sig = "0000000000000000"
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, "RECEIPT|%s|%s", payload, sig)
 }
 
 func (s *server) list(w http.ResponseWriter, r *http.Request) {

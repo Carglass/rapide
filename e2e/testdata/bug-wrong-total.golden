@@ -1,9 +1,13 @@
-rapide <version> · .rapide/rapide.yaml · 9 scenarios · seed 1
+rapide <version> · .rapide/rapide.yaml · 12 scenarios · seed 1
+webhook_sink go run ./.rapide/mock/webhook → http://127.0.0.1:<port> ready in <time>
 sut       go run . → http://127.0.0.1:<port> ready in <time>
 
 PASS  Access › Orders need a signed-in customer (<time>)
 PASS  Built-in steps › The health endpoint answers (<time>)
 FAIL  Built-in steps › Matchers check the shape of a response (<time>)
+FAIL  Malleable capabilities and recording proxies › A signed binary order receipt is decoded and verified (<time>)
+PASS  Malleable capabilities and recording proxies › Order confirmation delivers a recorded outbound webhook (<time>)
+PASS  Malleable capabilities and recording proxies › A cancelled order emits no confirmation webhook (<time>)
 FAIL  Orders › A new order is pending with its total (<time>)
 PASS  Orders › An order is confirmed shortly after it is placed (<time>)
 PASS  Orders › A cancelled order cannot be cancelled again (<time>)
@@ -23,16 +27,29 @@ FAIL  Built-in steps › Matchers check the shape of a response
   sut log   (no output while this scenario ran)
   timeline  <out>/<run>/scenarios/03-built-in-steps-matchers-check-the-shape-of-a-response/timeline.jsonl
 
+FAIL  Malleable capabilities and recording proxies › A signed binary order receipt is decoded and verified
+  scenario  .rapide/features/malleable.feature:6
+  step      Then the signed receipt of "Ada" verifies for a total of 2400  (.rapide/features/malleable.feature:8)
+  defined   .rapide/rapide.yaml:151  the signed receipt of {string} verifies for a total of {int}
+  action    receipt.inspect  (.rapide/rapide.yaml:154)
+  assertion observation did not match
+            $.total: expected 2400, got 1200
+  expected  6178c28e668e5386
+  receipt   RECEIPT|v1|ord-2|Ada-2qcqwrkt|1200|pending|6178c28e668e5386
+  artifacts <out>/<run>/scenarios/04-malleable-capabilities-and-recording-proxies-a-signed-binary/artifacts/01-ord-2-receipt.bin
+  sut log   (no output while this scenario ran)
+  timeline  <out>/<run>/scenarios/04-malleable-capabilities-and-recording-proxies-a-signed-binary/timeline.jsonl
+
 FAIL  Orders › A new order is pending with its total
   scenario  .rapide/features/orders.feature:6
   step      Then the order of "Ada" is pending with a total of 3600  (.rapide/features/orders.feature:8)
-  defined   .rapide/rapide.yaml:45  the order of {string} is pending with a total of {int}
-  action    expect.value  (.rapide/rapide.yaml:49)
+  defined   .rapide/rapide.yaml:90  the order of {string} is pending with a total of {int}
+  action    expect.value  (.rapide/rapide.yaml:94)
   assertion value did not match
             $.total: expected 3600, got 2400
   sut log   (no output while this scenario ran)
-  timeline  <out>/<run>/scenarios/04-orders-a-new-order-is-pending-with-its-total/timeline.jsonl
+  timeline  <out>/<run>/scenarios/07-orders-a-new-order-is-pending-with-its-total/timeline.jsonl
 
-7 passed, 2 failed (9 scenarios) in <time>
+9 passed, 3 failed (12 scenarios) in <time>
 report    <out>/<run>/report.json
-rerun     rapide run --seed 1 .rapide/features/builtin.feature:12 .rapide/features/orders.feature:6
+rerun     rapide run --seed 1 .rapide/features/builtin.feature:12 .rapide/features/malleable.feature:6 .rapide/features/orders.feature:6

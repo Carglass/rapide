@@ -1,6 +1,7 @@
-// Package runner runs a suite: it loads the system description and the
-// features, starts the system under test, runs each scenario and writes the
-// evidence.
+// Package runner runs a suite: it loads the system description, discovers
+// capability manifests, validates everything up front, starts managed
+// participants and recording proxies, runs scenarios with vacuity enforcement,
+// and writes evidence and provenance.
 package runner
 
 import (
@@ -22,9 +23,12 @@ import (
 	tagexpressions "github.com/cucumber/tag-expressions/go/v11"
 
 	"github.com/Carglass/rapide/internal/actions"
+	"github.com/Carglass/rapide/internal/capability"
 	"github.com/Carglass/rapide/internal/config"
 	"github.com/Carglass/rapide/internal/expr"
 	"github.com/Carglass/rapide/internal/feature"
+	"github.com/Carglass/rapide/internal/match"
+	"github.com/Carglass/rapide/internal/proxy"
 	"github.com/Carglass/rapide/internal/report"
 	"github.com/Carglass/rapide/internal/steps"
 	"github.com/Carglass/rapide/internal/sut"
@@ -44,14 +48,34 @@ const keepRuns = 20
 
 // Options configures a run.
 type Options struct {
-	ConfigPath string   // empty: look for .rapide/rapide.yaml from the current directory up
-	Paths      []string // feature files or folders, optionally file:line; empty: the features folder
-	Tags       string   // a Cucumber tag expression
-	OutDir     string   // empty: the out folder next to rapide.yaml
-	Seed       int64    // 0: pick one
-	Check      bool     // load and resolve steps without running anything
-	Version    string
-	Stdout     io.Writer
+	ConfigPath  string   // empty: look for .rapide/rapide.yaml from the current directory up
+	Paths       []string // feature files or folders, optionally file:line; empty: the features folder
+	Tags        string   // a Cucumber tag expression
+	OutDir      string   // empty: the out folder next to rapide.yaml
+	Seed        int64    // 0: pick one
+	Check       bool     // load and resolve steps without running anything
+	Version     string
+	Stdout      io.Writer
+	FaultEnv    map[string]string // optional env overrides injected by rapide prove
+	OnAssertion func(CapturedAssertion)
+}
+
+// CapturedAssertion records one expectation evaluated during a passing run.
+type CapturedAssertion struct {
+	ScenarioName        string
+	ScenarioURI         string
+	ScenarioLine        int
+	StepText            string
+	StepLine            int
+	Action              string
+	ActionSource        string
+	Expected            any
+	Actual              any
+	SelfReferential     bool
+	LeafCandidates      func(rawLeaf any) []any
+	Sanitize            func([]match.Mismatch, any) []match.Mismatch
+	Reeval              func(mutated any) (any, error)
+	CheckValueTautology func() (reason string, unproven bool)
 }
 
 // planned is a scenario with each step resolved to its definition.
@@ -62,6 +86,11 @@ type planned struct {
 
 // Run runs a suite and returns the process exit code.
 func Run(ctx context.Context, o Options) int {
+	code, _ := runWithReport(ctx, o)
+	return code
+}
+
+func runWithReport(ctx context.Context, o Options) (int, *report.Report) {
 	cwd, _ := os.Getwd()
 	out := &report.Printer{W: o.Stdout, Cwd: cwd, ProjectRoot: cwd}
 	rep := &report.Report{Version: o.Version, StartedAt: time.Now(), Scenarios: []*report.Scenario{}}
@@ -71,7 +100,7 @@ func Run(ctx context.Context, o Options) int {
 		found, err := config.Find(cwd)
 		if err != nil {
 			fmt.Fprintf(o.Stdout, "CONFIG ERROR\n  %v\n", err)
-			return ExitConfig
+			return ExitConfig, rep
 		}
 		cfgPath = found
 	}
@@ -80,9 +109,21 @@ func Run(ctx context.Context, o Options) int {
 
 	cfg, err := config.Load(cfgPath)
 	if cfg == nil {
-		return configError(out, rep, err, "")
+		return configError(out, rep, err, ""), rep
 	}
 	out.ProjectRoot = cfg.ProjectRoot
+	for _, p := range cfg.Participants {
+		if p.Role == "sut" {
+			out.HasSUT = true
+			break
+		}
+	}
+
+	engine, engErr := expr.New()
+	if engErr != nil {
+		return configError(out, rep, engErr, ""), rep
+	}
+
 	var problems config.Errors
 	collect := func(err error) {
 		var errs config.Errors
@@ -93,12 +134,31 @@ func Run(ctx context.Context, o Options) int {
 		}
 	}
 	collect(err)
-	reg, err := steps.New(cfg)
-	collect(err)
-	problems = append(problems, actions.Validate(cfg)...)
+
+	reg := actions.NewRegistry()
+	proxies := map[string]*proxy.Instance{}
+	proxyNames := make([]string, 0, len(cfg.Proxies))
+	for _, p := range cfg.Proxies {
+		proxyNames = append(proxyNames, p.Name)
+	}
+	proxy.RegisterAction(reg, proxies, proxyNames...)
+
+	// Load project capability manifests before validating steps so rapide check
+	// validates every project capability invocation up front.
+	previewBase, varErr := PreviewBaseScope(cfg, engine)
+	collect(varErr)
+	caps, capErrs := capability.Load(ctx, cfg, reg, engine, previewBase)
+	if ctx.Err() != nil {
+		return ExitInterrupted, rep
+	}
+	problems = append(problems, capErrs...)
+
+	stepReg, stepErr := steps.New(cfg)
+	collect(stepErr)
+	problems = append(problems, reg.Validate(cfg)...)
 	if len(problems) > 0 {
 		problems.Sort()
-		return configError(out, rep, problems, "")
+		return configError(out, rep, problems, ""), rep
 	}
 
 	selectors := make([]feature.Selector, 0, len(o.Paths))
@@ -110,12 +170,12 @@ func Run(ctx context.Context, o Options) int {
 	}
 	scenarios, err := feature.Load(selectors, cfg.ProjectRoot)
 	if err != nil {
-		return configError(out, rep, err, "")
+		return configError(out, rep, err, ""), rep
 	}
 	if o.Tags != "" {
 		tags, err := tagexpressions.Parse(o.Tags)
 		if err != nil {
-			return configError(out, rep, fmt.Errorf("--tags %q: %v", o.Tags, err), "")
+			return configError(out, rep, fmt.Errorf("--tags %q: %v", o.Tags, err), ""), rep
 		}
 		var kept []*feature.Scenario
 		for _, s := range scenarios {
@@ -126,15 +186,15 @@ func Run(ctx context.Context, o Options) int {
 		scenarios = kept
 	}
 	if len(scenarios) == 0 {
-		return configError(out, rep, errors.New("no scenarios to run: check the paths and --tags"), "")
+		return configError(out, rep, errors.New("no scenarios to run: check the paths and --tags"), ""), rep
 	}
 
-	plan, unresolved := resolve(cfg, reg, scenarios)
+	plan, unresolved := resolve(cfg, stepReg, scenarios)
 	if len(unresolved) > 0 {
 		e := &report.RunError{Kind: "undefined", Problems: unresolved,
 			Message: fmt.Sprintf("%d step%s without a single definition", len(unresolved), plural(len(unresolved)))}
 		out.RunError(e, "")
-		return ExitConfig
+		return ExitConfig, rep
 	}
 	if o.Check {
 		n := 0
@@ -142,7 +202,7 @@ func Run(ctx context.Context, o Options) int {
 			n += len(p.matches)
 		}
 		fmt.Fprintf(o.Stdout, "OK  %d scenario%s, %d step%s, every step defined\n", len(plan), plural(len(plan)), n, plural(n))
-		return ExitPassed
+		return ExitPassed, rep
 	}
 
 	rep.Seed = o.Seed
@@ -158,13 +218,24 @@ func Run(ctx context.Context, o Options) int {
 	rep.RunID = newRunID()
 	runDir := filepath.Join(outBase, rep.RunID)
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		return configError(out, rep, err, "")
+		return configError(out, rep, err, ""), rep
 	}
 	prepareOutBase(outBase, rep.RunID)
+	rep.Provenance = computeProvenance(cfg, scenarios, caps)
 
-	r := &run{cfg: cfg, rep: rep, runDir: runDir, out: out}
-	if r.engine, err = expr.New(); err != nil {
-		return configError(out, rep, err, runDir)
+	r := &run{
+		cfg:         cfg,
+		rep:         rep,
+		runDir:      runDir,
+		out:         out,
+		engine:      engine,
+		reg:         reg,
+		caps:        caps,
+		proxies:     proxies,
+		faultEnv:    o.FaultEnv,
+		onAssertion: o.OnAssertion,
+		covSeen:     map[string]bool{},
+		gapSeen:     map[string]bool{},
 	}
 	out.Header(rep, len(plan))
 	code := r.execute(ctx, plan)
@@ -190,7 +261,69 @@ func Run(ctx context.Context, o Options) int {
 	if code == ExitPassed && rep.Status == report.Failed {
 		code = ExitFailed
 	}
-	return code
+	return code, rep
+}
+
+// PreviewBaseScope constructs the base CEL scope available before runtime
+// participants start (used by rapide check, rapide actions, and manifest loading).
+func PreviewBaseScope(cfg *config.Config, engine *expr.Engine) (expr.Scope, error) {
+	env := currentEnvMap(nil)
+	parts := map[string]any{}
+	for _, p := range cfg.Participants {
+		parts[p.Name] = map[string]any{"url": "", "port": int64(0), "host": "127.0.0.1", "dir": cfg.ProjectRoot}
+	}
+	prx := map[string]any{}
+	for _, p := range cfg.Proxies {
+		prx[p.Name] = map[string]any{"url": "", "port": int64(0), "host": "127.0.0.1"}
+	}
+	sutMap := map[string]any{"url": "", "port": int64(0), "host": "127.0.0.1", "dir": cfg.ProjectRoot}
+	for _, p := range cfg.Participants {
+		if p.Role == "sut" {
+			if sm, ok := parts[p.Name].(map[string]any); ok {
+				sutMap = sm
+				break
+			}
+		}
+	}
+	base := expr.Scope{
+		"env":          env,
+		"project":      map[string]any{"root": cfg.ProjectRoot},
+		"run":          map[string]any{"id": "", "dir": ""},
+		"sut":          sutMap,
+		"participants": parts,
+		"proxies":      prx,
+	}
+	vars, err := evalVars(engine, cfg.Vars, base)
+	base["vars"] = vars
+	return base, err
+}
+
+// evalVars resolves {{ }} templates inside vars: against project/env/run scope.
+func evalVars(engine *expr.Engine, raw map[string]any, scope expr.Scope) (map[string]any, error) {
+	if engine == nil || len(raw) == 0 {
+		return raw, nil
+	}
+	v, err := engine.Eval(raw, scope)
+	if err != nil {
+		return raw, fmt.Errorf("vars: %w", err)
+	}
+	if m, ok := v.(map[string]any); ok {
+		return m, nil
+	}
+	return raw, nil
+}
+
+func currentEnvMap(overrides map[string]string) map[string]any {
+	env := map[string]any{}
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	for k, v := range overrides {
+		env[k] = v
+	}
+	return env
 }
 
 // resolve finds the definition of every step, and reports every step that has
@@ -298,6 +431,19 @@ func uid(seed int64, uri string, line int) string {
 	return s[:8]
 }
 
+// traceIDs generates deterministic W3C traceparent metadata from the scenario seed.
+func traceIDs(seed int64, uri string, line int) (traceID, traceparent string) {
+	h1 := fnv.New64a()
+	fmt.Fprintf(h1, "trace1/%d/%s:%d", seed, uri, line)
+	h2 := fnv.New64a()
+	fmt.Fprintf(h2, "trace2/%d/%s:%d", seed, uri, line)
+	h3 := fnv.New64a()
+	fmt.Fprintf(h3, "span/%d/%s:%d", seed, uri, line)
+	tid := fmt.Sprintf("%016x%016x", h1.Sum64(), h2.Sum64())
+	sid := fmt.Sprintf("%016x", h3.Sum64())
+	return tid, fmt.Sprintf("00-%s-%s-01", tid, sid)
+}
+
 func slug(s string) string {
 	var b strings.Builder
 	dash := false
@@ -323,85 +469,235 @@ func plural(n int) string {
 	return "s"
 }
 
-// startSUT starts the system under test and waits until it is ready.
-func (r *run) startSUT(ctx context.Context) error {
-	s := r.cfg.SUT
-	port := s.Port
-	if port == 0 {
+type runningParticipant struct {
+	spec     *config.Participant
+	rep      *report.Participant
+	proc     *sut.Process
+	freshDir string
+}
+
+// startParticipant launches one managed participant and waits for its readiness probe.
+func (r *run) startParticipant(ctx context.Context, spec *config.Participant) (*runningParticipant, error) {
+	port := spec.Port
+	if spec.NeedPort && port == 0 {
 		p, err := sut.FreePort()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		port = p
 	}
-	r.sutURL = fmt.Sprintf("http://127.0.0.1:%d", port)
-	r.base["sut"] = map[string]any{"url": r.sutURL, "port": int64(port), "host": "127.0.0.1"}
+	urlStr := ""
+	if port > 0 {
+		urlStr = fmt.Sprintf("http://127.0.0.1:%d", port)
+	}
 
-	command := make([]string, len(s.Command))
-	for i, c := range s.Command {
+	dir := r.cfg.ProjectRoot
+	var freshDir string
+	switch spec.Workdir {
+	case "":
+	case "fresh":
+		tmp, err := os.MkdirTemp("", "rapide-"+spec.Name+"-")
+		if err != nil {
+			return nil, err
+		}
+		freshDir = tmp
+		dir = tmp
+	default:
+		dir = spec.Workdir
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(r.cfg.ProjectRoot, dir)
+		}
+	}
+
+	info := map[string]any{"url": urlStr, "port": int64(port), "host": "127.0.0.1", "dir": dir}
+	r.participantsScope[spec.Name] = info
+	if spec.Name == "sut" || (spec.Role == "sut" && len(r.base["sut"].(map[string]any)) == 0) {
+		r.base["sut"] = info
+	}
+
+	command := make([]string, len(spec.Command))
+	for i, c := range spec.Command {
 		v, err := r.engine.EvalString(c, r.base)
 		if err != nil {
-			return fmt.Errorf("sut.command: %w", err)
+			cleanupDir(freshDir)
+			return nil, fmt.Errorf("%s.command: %w", spec.Name, err)
 		}
 		text, err := expr.Text(v)
 		if err != nil {
-			return fmt.Errorf("sut.command: %w", err)
+			cleanupDir(freshDir)
+			return nil, fmt.Errorf("%s.command: %w", spec.Name, err)
 		}
 		command[i] = text
 	}
 	if strings.Contains(command[0], "/") && !filepath.IsAbs(command[0]) {
 		command[0] = filepath.Join(r.cfg.ProjectRoot, command[0])
 	}
+
 	var env []string
-	names := make([]string, 0, len(s.Env))
-	for k := range s.Env {
+	names := make([]string, 0, len(spec.Env))
+	for k := range spec.Env {
 		names = append(names, k)
 	}
 	sort.Strings(names)
 	for _, k := range names {
-		v, err := r.engine.EvalString(s.Env[k], r.base)
+		v, err := r.engine.EvalString(spec.Env[k], r.base)
 		if err != nil {
-			return fmt.Errorf("sut.env.%s: %w", k, err)
+			cleanupDir(freshDir)
+			return nil, fmt.Errorf("%s.env.%s: %w", spec.Name, k, err)
 		}
 		text, err := expr.Text(v)
 		if err != nil {
-			return fmt.Errorf("sut.env.%s: %w", k, err)
+			cleanupDir(freshDir)
+			return nil, fmt.Errorf("%s.env.%s: %w", spec.Name, k, err)
 		}
 		env = append(env, k+"="+text)
 	}
+	// Inject fault overrides (from rapide prove) directly into participant env.
+	if len(r.faultEnv) > 0 {
+		fks := make([]string, 0, len(r.faultEnv))
+		for k := range r.faultEnv {
+			fks = append(fks, k)
+		}
+		sort.Strings(fks)
+		for _, k := range fks {
+			env = append(env, k+"="+r.faultEnv[k])
+		}
+	}
 
-	dir := r.cfg.ProjectRoot
-	switch s.Workdir {
-	case "":
-	case "fresh":
-		tmp, err := os.MkdirTemp("", "rapide-sut-")
+	logName := spec.Name + ".log"
+	fullEnv := sut.Environ(os.Environ(), spec.InheritEnv, env)
+	repPart := &report.Participant{
+		Name:    spec.Name,
+		Role:    spec.Role,
+		Command: command,
+		Dir:     dir,
+		URL:     urlStr,
+		Port:    port,
+		Log:     logName,
+	}
+	proc, err := sut.Start(sut.Spec{
+		Name:    spec.Name,
+		Command: command,
+		Dir:     dir,
+		Env:     fullEnv,
+		LogPath: filepath.Join(r.runDir, logName),
+	})
+	if err != nil {
+		cleanupDir(freshDir)
+		return nil, fmt.Errorf("could not start %s: %w", strings.Join(command, " "), err)
+	}
+	rp := &runningParticipant{spec: spec, rep: repPart, proc: proc, freshDir: freshDir}
+
+	start := time.Now()
+	switch spec.Ready.Kind {
+	case "http":
+		err = proc.WaitReady(ctx, urlStr+spec.Ready.Path, spec.Ready.Status, spec.Ready.Timeout)
+	case "tcp":
+		addr := spec.Ready.TCP
+		if addr == "" {
+			addr = fmt.Sprintf("127.0.0.1:%d", port)
+		} else {
+			v, evalErr := r.engine.EvalString(addr, r.base)
+			if evalErr != nil {
+				err = evalErr
+			} else {
+				addr, err = expr.Text(v)
+			}
+		}
+		if err == nil {
+			err = proc.WaitReadyTCP(ctx, addr, spec.Ready.Timeout)
+		}
+	case "command":
+		probeCmd := make([]string, len(spec.Ready.Command))
+		for i, c := range spec.Ready.Command {
+			v, evalErr := r.engine.EvalString(c, r.base)
+			if evalErr != nil {
+				err = evalErr
+				break
+			}
+			probeCmd[i], err = expr.Text(v)
+			if err != nil {
+				break
+			}
+		}
+		if err == nil {
+			if len(probeCmd) > 0 && strings.Contains(probeCmd[0], "/") && !filepath.IsAbs(probeCmd[0]) {
+				probeCmd[0] = filepath.Join(r.cfg.ProjectRoot, probeCmd[0])
+			}
+			err = proc.WaitReadyCommand(ctx, probeCmd, dir, fullEnv, spec.Ready.Timeout)
+		}
+	case "none", "":
+		// Ready immediately.
+	}
+	if err != nil {
+		return rp, err
+	}
+	repPart.ReadyMS = time.Since(start).Milliseconds()
+	return rp, nil
+}
+
+func cleanupDir(dir string) {
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+func (r *run) startProxies() error {
+	for _, p := range r.cfg.Proxies {
+		v, err := r.engine.EvalString(p.Target, r.base)
+		if err != nil {
+			return fmt.Errorf("proxies.%s.target: %w", p.Name, err)
+		}
+		target, err := expr.Text(v)
+		if err != nil {
+			return fmt.Errorf("proxies.%s.target: %w", p.Name, err)
+		}
+		inst, err := proxy.Start(p.Name, target, p.Port)
 		if err != nil {
 			return err
 		}
-		r.freshDir = tmp
-		dir = tmp
-	default:
-		dir = s.Workdir
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(r.cfg.ProjectRoot, dir)
+		r.proxies[p.Name] = inst
+		r.proxyOrder = append(r.proxyOrder, inst)
+		r.proxiesScope[p.Name] = map[string]any{
+			"url":  inst.URL,
+			"port": int64(inst.Port),
+			"host": "127.0.0.1",
 		}
 	}
-
-	r.rep.SUT = &report.SUT{Command: command, Dir: dir, URL: r.sutURL, Log: "sut.log"}
-	proc, err := sut.Start(sut.Spec{
-		Command: command,
-		Dir:     dir,
-		Env:     sut.Environ(os.Environ(), s.InheritEnv, env),
-		LogPath: filepath.Join(r.runDir, "sut.log"),
-	})
-	if err != nil {
-		return fmt.Errorf("could not start %s: %w", strings.Join(command, " "), err)
-	}
-	r.proc = proc
-	start := time.Now()
-	if err := proc.WaitReady(ctx, r.sutURL+s.Ready.Path, s.Ready.Status, s.Ready.Timeout); err != nil {
-		return err
-	}
-	r.rep.SUT.ReadyMS = time.Since(start).Milliseconds()
 	return nil
+}
+
+func (r *run) stopAll() {
+	r.caps.Close()
+	for i := len(r.participants) - 1; i >= 0; i-- {
+		rp := r.participants[i]
+		if rp.proc != nil {
+			rp.proc.Stop(5 * time.Second)
+		}
+		cleanupDir(rp.freshDir)
+	}
+	for i := len(r.proxyOrder) - 1; i >= 0; i-- {
+		r.proxyOrder[i].Close()
+	}
+}
+
+// recordCoverage deduplicates observed surface points onto the report.
+func (r *run) recordCoverage(surface, id string) {
+	key := surface + "\x00" + id
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
+	if !r.covSeen[key] {
+		r.covSeen[key] = true
+		r.rep.Coverage = append(r.rep.Coverage, report.CoveragePoint{Surface: surface, ID: id})
+	}
+}
+
+// recordGap deduplicates run-level evidence gaps onto the report.
+func (r *run) recordGap(msg string) {
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
+	if !r.gapSeen[msg] {
+		r.gapSeen[msg] = true
+		r.rep.EvidenceGaps = append(r.rep.EvidenceGaps, msg)
+	}
 }
