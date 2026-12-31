@@ -732,6 +732,7 @@ func (ls *liveSession) execAction(ctx context.Context, req DoRequest) ExecResult
 	prevArt := len(ls.sc.res.Artifacts)
 	prevGap := len(ls.sc.res.Gaps)
 	prevProxy := ls.snapshotProxyCounts()
+	prevVars := deepCloneMap(ls.sc.vars)
 	deltaLogs := ls.beginSUTDelta()
 	ls.tl.add("action", map[string]any{"action": act.Name, "source": "session"})
 
@@ -747,6 +748,7 @@ func (ls *liveSession) execAction(ctx context.Context, req DoRequest) ExecResult
 	ls.sc.currentAction = nil
 
 	if ctx.Err() != nil {
+		ls.sc.vars = prevVars
 		if spec != nil && spec.Observes {
 			ls.clearObservations()
 		}
@@ -756,6 +758,7 @@ func (ls *liveSession) execAction(ctx context.Context, req DoRequest) ExecResult
 		return res
 	}
 	if exited, msg, logTail := ls.checkSUTExited(); exited {
+		ls.sc.vars = prevVars
 		ls.clearObservations()
 		res.Status = "sut_exited"
 		res.ExitCode = ExitSUT
@@ -764,6 +767,7 @@ func (ls *liveSession) execAction(ctx context.Context, req DoRequest) ExecResult
 		return res
 	}
 	if err != nil {
+		ls.sc.vars = prevVars
 		if spec != nil && spec.Observes {
 			// Clear observations on any failed observing action so a subsequent
 			// expect.response cannot verify an unrecorded or older observation.
@@ -929,10 +933,13 @@ func (ls *liveSession) execStep(ctx context.Context, req StepRequest) ExecResult
 		return res
 	}
 	if runErr != nil {
-		// Roll back saved vars and observations from failed steps so follow-up
-		// checks and `promote` never depend on an unrecorded failing step.
+		// Roll back saved vars from failed steps so follow-up checks and `promote`
+		// never depend on an unrecorded failing step; only clear observations if
+		// this step produced a new observation or evaluated no assertions.
 		ls.sc.vars = prevVars
-		ls.clearObservations()
+		if ls.sc.obsSeq > prevObsSeq || res.Assertions == 0 {
+			ls.clearObservations()
+		}
 		res.Error = stepRes.Error
 		if res.Error != nil && (res.Error.Kind == "assertion" || res.Error.Kind == "vacuous") {
 			res.Status = "failed"
@@ -984,6 +991,10 @@ func (ls *liveSession) handleRestart(w http.ResponseWriter, r *http.Request) {
 		ls.busy.Store(false)
 		ls.execMu.Unlock()
 	}()
+	if r.Context().Err() != nil {
+		writeJSONResponse(w, RestartResult{ExitCode: ExitInterrupted})
+		return
+	}
 	start := time.Now()
 	restarted, runErr, code := ls.restartParticipants(r.Context(), req)
 	stale := ls.isConfigStale()
@@ -1195,6 +1206,7 @@ func portBindable(ctx context.Context, port int) bool {
 
 func (ls *liveSession) reloadRunCapabilities(ctx context.Context) error {
 	ls.r.caps.Close()
+	ls.capsPrepared = false
 	capLog := func(name, line string) {
 		ls.recordLogLine("cap-"+name, line)
 		ls.tl.add("capability_log", map[string]any{"capability": name, "line": line})
@@ -1285,6 +1297,10 @@ func (ls *liveSession) handleReset(w http.ResponseWriter, r *http.Request) {
 		ls.busy.Store(false)
 		ls.execMu.Unlock()
 	}()
+	if r.Context().Err() != nil {
+		writeJSONResponse(w, ResetResult{Error: r.Context().Err().Error(), ExitCode: ExitInterrupted})
+		return
+	}
 	ls.resetSegmentState()
 	if err := ls.r.caps.BeforeScenario(r.Context(), ls.sc.info); err != nil {
 		writeJSONResponse(w, ResetResult{Error: err.Error(), ExitCode: ExitFailed})
@@ -1490,8 +1506,11 @@ func (ls *liveSession) savedPreview(actionName string, params map[string]any) ma
 			root = k[:idx]
 		}
 		if v, ok := ls.sc.vars[root]; ok {
-			out[root] = redactValueForOutput(deepCloneValue(v))
+			out[root] = deepCloneValue(v)
 		}
+	}
+	if red, ok := redactValueForOutput(out).(map[string]any); ok {
+		return red
 	}
 	return out
 }

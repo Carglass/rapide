@@ -132,7 +132,7 @@ func Up(ctx context.Context, o UpOptions) int {
 	}
 	if probe.active {
 		if !o.Replace {
-			return renderAlreadyRunning(o.AsJSON, t.out, probe.state, probe.status, o.Seed)
+			return renderAlreadyRunning(o.AsJSON, t.out, t.cfg, probe.state, probe.status, o.Seed)
 		}
 		if err := shutdownSession(ctx, probe.state, t.outBase); err != nil {
 			return emitClientError(o.Stdout, o.AsJSON, "SESSION ERROR", err.Error(), ExitSUT)
@@ -178,7 +178,7 @@ func Up(ctx context.Context, o UpOptions) int {
 		close(exited)
 	}()
 
-	ready, waitCode := waitForReadyFile(ctx, readyFile, cmd, exited)
+	ready, waitCode := waitForReadyFile(ctx, readyFile, cmd, exited, o.Stdout)
 	if waitCode != ExitPassed {
 		if waitCode == ExitInterrupted {
 			return ExitInterrupted
@@ -244,7 +244,7 @@ func acquireUpLock(ctx context.Context, outBase string) (func(), error) {
 	}
 }
 
-func waitForReadyFile(ctx context.Context, readyFile string, cmd *exec.Cmd, exited <-chan struct{}) (*ReadyReport, int) {
+func waitForReadyFile(ctx context.Context, readyFile string, cmd *exec.Cmd, exited <-chan struct{}, w io.Writer) (*ReadyReport, int) {
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -253,7 +253,9 @@ func waitForReadyFile(ctx context.Context, readyFile string, cmd *exec.Cmd, exit
 		}
 		select {
 		case <-ctx.Done():
-			stopChildProcess(cmd, exited)
+			if killed := stopChildProcess(cmd, exited); killed && w != nil {
+				fmt.Fprintf(w, "INTERRUPTED  session daemon did not stop within grace period and was force-killed; verify no participant processes remain\n")
+			}
 			return nil, ExitInterrupted
 		case <-exited:
 			if r, code, ok := readReadyReport(readyFile); ok {
@@ -284,18 +286,24 @@ func readReadyReport(path string) (*ReadyReport, int, bool) {
 	return &r, code, true
 }
 
-func stopChildProcess(cmd *exec.Cmd, exited <-chan struct{}) {
+// stopChildProcess waits longer than startup stop (3s) + parallel stopAll (5s)
+// before escalating to SIGKILL so managed participants are never orphaned.
+func stopChildProcess(cmd *exec.Cmd, exited <-chan struct{}) bool {
 	sut.SignalGroup(cmd, false)
 	select {
 	case <-exited:
-	case <-time.After(3 * time.Second):
+		return false
+	case <-time.After(10 * time.Second):
 		sut.SignalGroup(cmd, true)
 		<-exited
+		return true
 	}
 }
 
-func renderAlreadyRunning(asJSON bool, out *report.Printer, st *SessionState, status *SessionStatus, reqSeed int64) int {
+func renderAlreadyRunning(asJSON bool, out *report.Printer, cfg *config.Config, st *SessionState, status *SessionStatus, reqSeed int64) int {
+	liveByName := map[string]ParticipantStatus{}
 	for _, p := range status.Participants {
+		liveByName[p.Name] = p
 		if p.Role == "sut" && !p.Alive {
 			code := 0
 			if p.ExitCode != nil {
@@ -303,6 +311,16 @@ func renderAlreadyRunning(asJSON bool, out *report.Printer, st *SessionState, st
 			}
 			msg := fmt.Sprintf("live session %s is running, but SUT %q exited with code %d (run `rapide restart` or `rapide up --replace`)", st.SessionID, p.Name, code)
 			return emitClientError(out.W, asJSON, "SUT EXITED", msg, ExitSUT)
+		}
+	}
+	if cfg != nil {
+		for _, sp := range cfg.Participants {
+			if sp.Role == "sut" {
+				if _, ok := liveByName[sp.Name]; !ok {
+					msg := fmt.Sprintf("live session %s is running, but SUT %q is not running (run `rapide restart` or `rapide up --replace`)", st.SessionID, sp.Name)
+					return emitClientError(out.W, asJSON, "SUT EXITED", msg, ExitSUT)
+				}
+			}
 		}
 	}
 	if asJSON {

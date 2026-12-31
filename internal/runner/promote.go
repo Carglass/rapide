@@ -13,8 +13,8 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/Carglass/rapide/internal/actions"
-	"github.com/Carglass/rapide/internal/config"
 	"github.com/Carglass/rapide/internal/expr"
+	"github.com/Carglass/rapide/internal/steps"
 )
 
 // PromoteOptions configures `rapide promote`.
@@ -85,8 +85,9 @@ func Promote(ctx context.Context, o PromoteOptions) int {
 		scenarioName = "Verified behaviour"
 	}
 	stepPrefix := derivePromotePrefix(o.Name, o.FeatureName, o.OutFeature, o.OutSteps)
+	stepReg, _ := steps.New(t.cfg)
 
-	featureText, stepsYAML, redacted := renderPromoted(featureName, scenarioName, stepPrefix, hist.Entries, projectStepOverridesBuiltin(t.cfg.Steps))
+	featureText, stepsYAML, redacted := renderPromoted(featureName, scenarioName, stepPrefix, hist.Entries, stepReg)
 
 	if err := writePromotedFiles(o, t, featureText, stepsYAML); err != nil {
 		fmt.Fprintf(o.Stdout, "PROMOTE ERROR\n  %v\n", err)
@@ -157,7 +158,7 @@ func writeFileCreatingDir(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-func renderPromoted(featureName, scenarioName, stepPrefix string, entries []HistoryEntry, builtinShadowed bool) (featureText, stepsYAML string, redacted int) {
+func renderPromoted(featureName, scenarioName, stepPrefix string, entries []HistoryEntry, stepReg *steps.Registry) (featureText, stepsYAML string, redacted int) {
 	var fb strings.Builder
 	fmt.Fprintf(&fb, "Feature: %s\n\n", featureName)
 	fmt.Fprintf(&fb, "  Scenario: %s\n", scenarioName)
@@ -195,12 +196,18 @@ func renderPromoted(featureName, scenarioName, stepPrefix string, entries []Hist
 				}
 				line = kw + line
 			}
+			docStr, docRedacted := sanitizePromotedDocString(e.DocString)
+			redacted += docRedacted
 			fmt.Fprintf(&fb, "    %s\n", line)
-			writePromotedDoc(&fb, e.DocString, e.DocMediaType)
+			writePromotedDoc(&fb, docStr, e.DocMediaType)
 			continue
 		}
-		if !usedReqHeaders && !builtinShadowed {
-			if line, doc, matched := matchBuiltinPromoted(e); matched {
+		// Always sanitize parameters BEFORE deciding whether built-in step
+		// conversion applies, so credentials never leak into committed .feature files.
+		sanitized, n := sanitizePromotedMap(e.Params)
+		redacted += n
+		if n == 0 && !usedReqHeaders {
+			if line, doc, matched := matchBuiltinPromoted(e.Action, sanitized); matched && resolvesToBuiltin(stepReg, line) {
 				fmt.Fprintf(&fb, "    %s\n", line)
 				writePromotedDoc(&fb, doc, "json")
 				continue
@@ -215,8 +222,6 @@ func renderPromoted(featureName, scenarioName, stepPrefix string, entries []Hist
 		}
 		pattern := fmt.Sprintf("%s step %d %s %s", prefix, stepIdx, verb, e.Action)
 		fmt.Fprintf(&fb, "    %s %s\n", kw, pattern)
-		sanitized, n := sanitizePromotedMap(e.Params)
-		redacted += n
 		custom = append(custom, promotedStepDef{
 			Keyword: yamlKw,
 			Pattern: pattern,
@@ -228,6 +233,35 @@ func renderPromoted(featureName, scenarioName, stepPrefix string, entries []Hist
 		stepsYAML = renderPromotedStepsYAML(custom)
 	}
 	return fb.String(), stepsYAML, redacted
+}
+
+func sanitizePromotedDocString(raw string) (string, int) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || (!strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[")) {
+		return raw, 0
+	}
+	decoded, err := actions.DecodeJSON([]byte(trimmed))
+	if err != nil {
+		return raw, 0
+	}
+	cleaned, n := sanitizePromotedValue(decoded)
+	if n == 0 {
+		return raw, 0
+	}
+	data, err := json.MarshalIndent(cleaned, "", "  ")
+	if err != nil {
+		return raw, 0
+	}
+	return string(data), n
+}
+
+func resolvesToBuiltin(stepReg *steps.Registry, fullLine string) bool {
+	if stepReg == nil {
+		return false
+	}
+	_, _, text := splitStepSentence(fullLine)
+	m, err := stepReg.Find(text)
+	return err == nil && m != nil && m.Def != nil && m.Def.Builtin
 }
 
 func derivePromotePrefix(name, featureName, outFeature, outSteps string) string {
@@ -335,21 +369,8 @@ func sessionUsedRequestHeaders(entries []HistoryEntry) bool {
 	return false
 }
 
-func projectStepOverridesBuiltin(defs []*config.StepDef) bool {
-	for _, d := range defs {
-		if d.Builtin {
-			continue
-		}
-		p := strings.ToLower(d.Pattern)
-		if strings.HasPrefix(p, "i send a ") || strings.HasPrefix(p, "the response status is ") {
-			return true
-		}
-	}
-	return false
-}
-
 // parseSensitiveHeaderStep detects built-in `the request header "<name>" is "<value>"`
-// (double or single quoted) with a non-templated sensitive header value.
+// (any mix of double or single quotes) with a non-templated sensitive header value.
 func parseSensitiveHeaderStep(sentence string) (headerName, keyword string, isSensitive bool) {
 	kw := "Given"
 	for _, prefix := range []string{"Given ", "When ", "Then ", "And ", "But "} {
@@ -365,28 +386,39 @@ func parseSensitiveHeaderStep(sentence string) (headerName, keyword string, isSe
 		return "", "", false
 	}
 	rest := strings.TrimSpace(sentence[idx+len(marker):])
-	if len(rest) < 2 || (rest[0] != '"' && rest[0] != '\'') {
+	name, afterName, ok := unquoteLeadingArg(rest)
+	if !ok || !actions.IsSensitiveHeader(name) {
 		return "", "", false
 	}
-	q := rest[0]
-	sep := fmt.Sprintf("%c is %c", q, q)
-	name, after, ok := strings.Cut(rest[1:], sep)
-	if !ok || !actions.IsSensitiveHeader(name) || len(after) < 1 || after[len(after)-1] != q {
+	afterIs, ok := strings.CutPrefix(strings.TrimSpace(afterName), "is ")
+	if !ok {
 		return "", "", false
 	}
-	val := after[:len(after)-1]
-	if val == "" || expr.HasTemplate(val) {
+	val, tail, ok := unquoteLeadingArg(strings.TrimSpace(afterIs))
+	if !ok || strings.TrimSpace(tail) != "" || val == "" || expr.HasTemplate(val) {
 		return "", "", false
 	}
 	return name, kw, true
 }
 
-func matchBuiltinPromoted(e HistoryEntry) (line, doc string, ok bool) {
-	switch e.Action {
+func unquoteLeadingArg(s string) (val, rest string, ok bool) {
+	if len(s) < 2 || (s[0] != '"' && s[0] != '\'') {
+		return "", "", false
+	}
+	q := s[0]
+	end := strings.IndexByte(s[1:], q)
+	if end < 0 {
+		return "", "", false
+	}
+	return s[1 : 1+end], s[2+end:], true
+}
+
+func matchBuiltinPromoted(action string, params map[string]any) (line, doc string, ok bool) {
+	switch action {
 	case "http.request":
-		return matchBuiltinHTTP(e.Params)
+		return matchBuiltinHTTP(params)
 	case "expect.response":
-		return matchBuiltinExpectResponse(e.Params)
+		return matchBuiltinExpectResponse(params)
 	default:
 		return "", "", false
 	}
