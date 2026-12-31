@@ -25,33 +25,72 @@ const DirName = ".rapide"
 
 // Config is a loaded system description.
 type Config struct {
-	Path        string // absolute path to rapide.yaml
-	Dir         string // folder holding rapide.yaml
-	ProjectRoot string // parent of .rapide, or Dir when rapide.yaml is elsewhere
-	SUT         *SUT
-	Vars        map[string]any
-	Types       []*ParamType
-	Steps       []*StepDef
+	Path         string   // absolute path to rapide.yaml
+	Dir          string   // folder holding rapide.yaml
+	ProjectRoot  string   // parent of .rapide, or Dir when rapide.yaml is elsewhere
+	StepFiles    []string // absolute paths to loaded .rapide/steps/*.yaml files
+	SUT          *Participant
+	Participants []*Participant
+	Proxies      []*Proxy
+	Capabilities []*Capability
+	Faults       []*Fault
+	Vars         map[string]any
+	Types        []*ParamType
+	Steps        []*StepDef
 }
 
-// SUT describes how to start the system under test.
-type SUT struct {
-	Command []string
-	Workdir string // "" (project root), "fresh" (an empty temp dir), or a path
-	Env     map[string]string
-	// InheritEnv lists the variables of rapide's environment the SUT starts
-	// with, as names or path.Match patterns such as LC_*. Nil passes them all.
-	InheritEnv []string
-	Port       int // fixed port; 0 picks a free one
+// Participant describes a managed long-lived process supervised by rapide
+// (the system under test, a stateful mock, an SDK actor, a database, etc.).
+type Participant struct {
+	Name       string
+	Role       string // "sut" or "service"
+	Command    []string
+	Workdir    string // "" (project root), "fresh" (empty temp dir), or a path
+	Env        map[string]string
+	InheritEnv []string // nil inherits all; non-nil is an explicit allowlist of names/globs
+	Port       int      // fixed port; 0 allocates a free port when AllocatePort is true
+	NeedPort   bool     // allocate a loopback port (true for sut, or when port/http/tcp ready is used)
 	Ready      Ready
 	Source     string
 }
 
-// Ready says when the SUT is ready to be driven.
+// Ready says when a managed participant is ready to be driven.
 type Ready struct {
-	Path    string
-	Status  int
-	Timeout time.Duration
+	Kind    string        // "http", "tcp", "command", or "none"
+	Path    string        // for Kind == "http"
+	Status  int           // for Kind == "http" (default 200)
+	TCP     string        // optional host:port for Kind == "tcp"; empty uses 127.0.0.1:<port>
+	Command []string      // for Kind == "command"
+	Timeout time.Duration // default 30s
+}
+
+// Proxy describes a thin kernel-owned HTTP recording proxy sitting in front of
+// a target URL (e.g. a stateful mock participant or external endpoint).
+type Proxy struct {
+	Name   string
+	Target string // CEL-templated URL, e.g. "{{ participants.oidc.url }}"
+	Port   int    // 0 picks a free loopback port
+	Source string
+}
+
+// Capability describes a project-local executable speaking rapide's stdio
+// JSON-RPC 2.0 capability protocol.
+type Capability struct {
+	Name       string
+	Command    []string
+	Workdir    string // "" (project root), "fresh", or a path
+	Env        map[string]string
+	InheritEnv []string
+	Timeout    time.Duration // default 30s
+	Source     string
+}
+
+// Fault declares an injectable defect that rapide prove verifies is caught.
+type Fault struct {
+	Name       string
+	Env        map[string]string
+	ExpectFail []string // optional scenario names that must fail
+	Source     string
 }
 
 // ParamType is a Cucumber Expressions custom parameter type.
@@ -71,7 +110,7 @@ type StepDef struct {
 	Builtin bool
 }
 
-// Action is one built-in operation a step runs.
+// Action is one operation a step runs (core, bundled, or project capability).
 type Action struct {
 	Name   string
 	Params any
@@ -125,11 +164,11 @@ func (es Errors) Error() string {
 }
 
 // Rel returns path relative to the project root, as reports show it.
-func (c *Config) Rel(path string) string {
-	if rel, err := filepath.Rel(c.ProjectRoot, path); err == nil && !strings.HasPrefix(rel, "..") {
+func (c *Config) Rel(p string) string {
+	if rel, err := filepath.Rel(c.ProjectRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
 		return rel
 	}
-	return path
+	return p
 }
 
 // Find looks for .rapide/rapide.yaml in dir and its parents.
@@ -154,8 +193,8 @@ func Find(dir string) (string, error) {
 // Load reads a system description and every step file next to it. On
 // problems in the files it returns them as Errors along with what it could
 // load; it returns a nil Config only when the file cannot be read.
-func Load(path string) (*Config, error) {
-	abs, err := filepath.Abs(path)
+func Load(cfgPath string) (*Config, error) {
+	abs, err := filepath.Abs(cfgPath)
 	if err != nil {
 		return nil, err
 	}
@@ -178,6 +217,7 @@ func Load(path string) (*Config, error) {
 	more, _ := filepath.Glob(filepath.Join(cfg.Dir, "steps", "*.yml"))
 	stepFiles = append(stepFiles, more...)
 	sort.Strings(stepFiles)
+	cfg.StepFiles = stepFiles
 	for _, f := range stepFiles {
 		data, err := os.ReadFile(f)
 		if err != nil {
@@ -228,7 +268,7 @@ func (l *loader) file(name string, data []byte, main bool) {
 	root := doc.Content[0]
 	allowed := []string{"steps", "types"}
 	if main {
-		allowed = []string{"version", "sut", "vars", "types", "steps"}
+		allowed = []string{"version", "sut", "participants", "proxies", "capabilities", "faults", "vars", "types", "steps"}
 	}
 	fields := l.mapping(root, allowed)
 	if fields == nil {
@@ -238,8 +278,25 @@ func (l *loader) file(name string, data []byte, main bool) {
 		if v, ok := fields["version"]; ok && v.Value != "0" {
 			l.fail(v, "unsupported version %q: this rapide reads version 0", v.Value)
 		}
+		if n, ok := fields["participants"]; ok {
+			l.participants(n)
+		}
 		if n, ok := fields["sut"]; ok {
-			l.sut(n)
+			if l.hasParticipant("sut") {
+				l.fail(n, "sut cannot be set when participants.sut is also defined")
+			} else if p := l.participant("sut", "sut", n, true); p != nil {
+				l.cfg.SUT = p
+				l.cfg.Participants = append(l.cfg.Participants, p)
+			}
+		}
+		if n, ok := fields["proxies"]; ok {
+			l.proxies(n)
+		}
+		if n, ok := fields["capabilities"]; ok {
+			l.capabilities(n)
+		}
+		if n, ok := fields["faults"]; ok {
+			l.faults(n)
 		}
 		if n, ok := fields["vars"]; ok {
 			vars, ok := l.value(n).(map[string]any)
@@ -258,15 +315,32 @@ func (l *loader) file(name string, data []byte, main bool) {
 	}
 }
 
+func (l *loader) hasParticipant(name string) bool {
+	for _, p := range l.cfg.Participants {
+		if p.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAlias(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = n.Alias
+	}
+	return n
+}
+
 // mapping checks that n is a map with only allowed keys and returns its values by key.
 func (l *loader) mapping(n *yaml.Node, allowed []string) map[string]*yaml.Node {
+	n = resolveAlias(n)
 	if n.Kind != yaml.MappingNode {
 		l.fail(n, "expected a map")
 		return nil
 	}
 	out := map[string]*yaml.Node{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		k, v := n.Content[i], n.Content[i+1]
+		k, v := n.Content[i], resolveAlias(n.Content[i+1])
 		if !contains(allowed, k.Value) {
 			l.fail(k, "unknown key %q (expected one of: %s)", k.Value, strings.Join(allowed, ", "))
 			continue
@@ -276,90 +350,371 @@ func (l *loader) mapping(n *yaml.Node, allowed []string) map[string]*yaml.Node {
 	return out
 }
 
-func (l *loader) sut(n *yaml.Node) {
-	f := l.mapping(n, []string{"command", "workdir", "env", "inherit_env", "port", "ready"})
-	if f == nil {
-		return
+func validIdent(name string) bool {
+	if name == "" {
+		return false
 	}
-	s := &SUT{Source: l.at(n), Env: map[string]string{}, Ready: Ready{Status: 200, Timeout: 30 * time.Second}}
-	if c, ok := f["command"]; ok {
-		switch c.Kind {
-		case yaml.SequenceNode:
-			for _, item := range c.Content {
-				s.Command = append(s.Command, item.Value)
-			}
-		case yaml.ScalarNode:
-			s.Command = strings.Fields(c.Value)
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return false
 		}
 	}
-	if len(s.Command) == 0 {
-		l.fail(n, "sut.command is required, e.g. command: [go, run, ./cmd/server]")
+	return true
+}
+
+func (l *loader) participants(n *yaml.Node) {
+	n = resolveAlias(n)
+	if n.Kind != yaml.MappingNode {
+		l.fail(n, "participants must map names to participant specs")
+		return
+	}
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], resolveAlias(n.Content[i+1])
+		if !validIdent(k.Value) {
+			l.fail(k, "participant name %q must contain only letters, digits, _ or -", k.Value)
+			continue
+		}
+		if seen[k.Value] {
+			l.fail(k, "duplicate participant %q", k.Value)
+			continue
+		}
+		seen[k.Value] = true
+		role := "service"
+		if k.Value == "sut" {
+			role = "sut"
+		}
+		if p := l.participant(k.Value, role, v, false); p != nil {
+			l.cfg.Participants = append(l.cfg.Participants, p)
+			if p.Name == "sut" {
+				l.cfg.SUT = p
+			}
+		}
+	}
+}
+
+func (l *loader) participant(name, defaultRole string, n *yaml.Node, isSUTSugar bool) *Participant {
+	allowed := []string{"command", "workdir", "env", "inherit_env", "port", "ready"}
+	if !isSUTSugar {
+		allowed = append(allowed, "role")
+	}
+	f := l.mapping(n, allowed)
+	if f == nil {
+		return nil
+	}
+	prefix := "participants." + name
+	if isSUTSugar {
+		prefix = "sut"
+	}
+	p := &Participant{
+		Name:     name,
+		Role:     defaultRole,
+		Source:   l.at(n),
+		Env:      map[string]string{},
+		NeedPort: isSUTSugar,
+		Ready:    Ready{Kind: "none", Status: 200, Timeout: 30 * time.Second},
+	}
+	if r, ok := f["role"]; ok {
+		if r.Value != "sut" && r.Value != "service" {
+			l.fail(r, "%s.role must be sut or service, got %q", prefix, r.Value)
+		} else {
+			p.Role = r.Value
+		}
+	}
+	if c, ok := f["command"]; ok {
+		p.Command = decodeCommand(c)
+	}
+	if len(p.Command) == 0 {
+		l.fail(n, "%s.command is required, e.g. command: [go, run, ./cmd/server]", prefix)
 	}
 	if w, ok := f["workdir"]; ok {
-		s.Workdir = w.Value
+		p.Workdir = w.Value
 	}
 	if e, ok := f["env"]; ok {
 		env, ok := l.value(e).(map[string]any)
 		if !ok {
-			l.fail(e, "sut.env must be a map of names to values")
+			l.fail(e, "%s.env must be a map of names to values", prefix)
 		}
 		for k, v := range env {
-			s.Env[k] = fmt.Sprint(v)
+			p.Env[k] = fmt.Sprint(v)
 		}
 	}
 	if ie, ok := f["inherit_env"]; ok {
-		s.InheritEnv = []string{}
-		if ie.Kind != yaml.SequenceNode {
-			l.fail(ie, "sut.inherit_env must be a list of variable names, e.g. [PATH, HOME]")
-		}
-		for _, item := range ie.Content {
-			if _, err := path.Match(item.Value, ""); item.Kind != yaml.ScalarNode || item.Value == "" || err != nil {
-				l.fail(item, "sut.inherit_env: %q is not a variable name or pattern (use names, and * or ? as wildcards)", item.Value)
-				continue
-			}
-			s.InheritEnv = append(s.InheritEnv, item.Value)
-		}
+		p.InheritEnv = l.inheritEnv(prefix+".inherit_env", ie)
 	}
-	if p, ok := f["port"]; ok {
-		if err := p.Decode(&s.Port); err != nil {
-			l.fail(p, "sut.port must be a number")
+	if portNode, ok := f["port"]; ok {
+		p.NeedPort = true
+		if portNode.Value != "auto" {
+			if err := portNode.Decode(&p.Port); err != nil {
+				l.fail(portNode, "%s.port must be a number or \"auto\"", prefix)
+			}
 		}
 	}
 	if r, ok := f["ready"]; ok {
-		rf := l.mapping(r, []string{"path", "status", "timeout"})
-		if rf != nil {
-			if p, ok := rf["path"]; ok {
-				s.Ready.Path = p.Value
-			}
-			if st, ok := rf["status"]; ok {
-				if err := st.Decode(&s.Ready.Status); err != nil {
-					l.fail(st, "ready.status must be a number")
-				}
-			}
-			if t, ok := rf["timeout"]; ok {
-				d, err := time.ParseDuration(t.Value)
-				if err != nil {
-					l.fail(t, "ready.timeout: %v (use a duration such as 30s)", err)
-				}
-				s.Ready.Timeout = d
-			}
+		l.ready(prefix, p, r)
+	} else if isSUTSugar {
+		l.fail(n, "sut.ready.path is required (or set ready.tcp, ready.command, or ready.none: true)")
+	}
+	return p
+}
+
+func (l *loader) ready(prefix string, p *Participant, r *yaml.Node) {
+	rf := l.mapping(r, []string{"path", "status", "tcp", "command", "none", "timeout"})
+	if rf == nil {
+		return
+	}
+	if t, ok := rf["timeout"]; ok {
+		d, err := time.ParseDuration(t.Value)
+		if err != nil || d <= 0 {
+			l.fail(t, "ready.timeout must be a positive duration such as 30s")
+		} else {
+			p.Ready.Timeout = d
 		}
 	}
-	if s.Ready.Path == "" {
-		l.fail(n, "sut.ready.path is required: an HTTP path that answers once the SUT is ready, e.g. /health")
-	} else if !strings.HasPrefix(s.Ready.Path, "/") {
-		l.fail(n, "sut.ready.path must start with /")
+	if st, ok := rf["status"]; ok {
+		if err := st.Decode(&p.Ready.Status); err != nil {
+			l.fail(st, "ready.status must be a number")
+		}
 	}
-	l.cfg.SUT = s
+	modes := 0
+	if pathNode, ok := rf["path"]; ok {
+		modes++
+		p.Ready.Kind = "http"
+		p.Ready.Path = pathNode.Value
+		p.NeedPort = true
+		if !strings.HasPrefix(p.Ready.Path, "/") {
+			l.fail(r, "%s.ready.path must start with /", prefix)
+		}
+	}
+	if tcpNode, ok := rf["tcp"]; ok {
+		if tcpNode.Tag == "!!bool" {
+			var b bool
+			_ = tcpNode.Decode(&b)
+			if b {
+				modes++
+				p.Ready.Kind = "tcp"
+				p.NeedPort = true
+			}
+		} else {
+			modes++
+			p.Ready.Kind = "tcp"
+			p.Ready.TCP = tcpNode.Value
+		}
+	}
+	if cmdNode, ok := rf["command"]; ok {
+		modes++
+		p.Ready.Kind = "command"
+		p.Ready.Command = decodeCommand(cmdNode)
+		if len(p.Ready.Command) == 0 {
+			l.fail(cmdNode, "%s.ready.command cannot be empty", prefix)
+		}
+	}
+	if noneNode, ok := rf["none"]; ok {
+		var b bool
+		if err := noneNode.Decode(&b); err != nil {
+			l.fail(noneNode, "%s.ready.none must be true or false", prefix)
+		} else if b {
+			modes++
+			p.Ready.Kind = "none"
+		}
+	}
+	if modes > 1 {
+		l.fail(r, "%s.ready: pick only one of path, tcp, command, or none", prefix)
+	}
+	if modes == 0 && prefix == "sut" {
+		l.fail(r, "sut.ready.path is required: an HTTP path that answers once the SUT is ready, e.g. /health")
+	}
+}
+
+func (l *loader) proxies(n *yaml.Node) {
+	n = resolveAlias(n)
+	if n.Kind != yaml.MappingNode {
+		l.fail(n, "proxies must map names to proxy specs")
+		return
+	}
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], resolveAlias(n.Content[i+1])
+		if !validIdent(k.Value) {
+			l.fail(k, "proxy name %q must contain only letters, digits, _ or -", k.Value)
+			continue
+		}
+		if seen[k.Value] {
+			l.fail(k, "duplicate proxy %q", k.Value)
+			continue
+		}
+		seen[k.Value] = true
+		f := l.mapping(v, []string{"target", "port"})
+		if f == nil {
+			continue
+		}
+		pr := &Proxy{Name: k.Value, Source: l.at(v)}
+		if t, ok := f["target"]; ok {
+			pr.Target = t.Value
+		}
+		if pr.Target == "" {
+			l.fail(v, "proxies.%s.target is required, e.g. \"{{ participants.oidc.url }}\"", k.Value)
+		}
+		if p, ok := f["port"]; ok {
+			if err := p.Decode(&pr.Port); err != nil {
+				l.fail(p, "proxies.%s.port must be a number", k.Value)
+			}
+		}
+		l.cfg.Proxies = append(l.cfg.Proxies, pr)
+	}
+}
+
+func (l *loader) capabilities(n *yaml.Node) {
+	n = resolveAlias(n)
+	if n.Kind != yaml.MappingNode {
+		l.fail(n, "capabilities must map names to capability specs")
+		return
+	}
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], resolveAlias(n.Content[i+1])
+		if !validIdent(k.Value) {
+			l.fail(k, "capability name %q must contain only letters, digits, _ or -", k.Value)
+			continue
+		}
+		if seen[k.Value] {
+			l.fail(k, "duplicate capability %q", k.Value)
+			continue
+		}
+		seen[k.Value] = true
+		f := l.mapping(v, []string{"command", "workdir", "env", "inherit_env", "timeout"})
+		if f == nil {
+			continue
+		}
+		c := &Capability{
+			Name:    k.Value,
+			Env:     map[string]string{},
+			Timeout: 30 * time.Second,
+			Source:  l.at(v),
+		}
+		if cmd, ok := f["command"]; ok {
+			c.Command = decodeCommand(cmd)
+		}
+		if len(c.Command) == 0 {
+			l.fail(v, "capabilities.%s.command is required", k.Value)
+		}
+		if w, ok := f["workdir"]; ok {
+			c.Workdir = w.Value
+		}
+		if e, ok := f["env"]; ok {
+			env, ok := l.value(e).(map[string]any)
+			if !ok {
+				l.fail(e, "capabilities.%s.env must be a map of names to values", k.Value)
+			}
+			for ek, ev := range env {
+				c.Env[ek] = fmt.Sprint(ev)
+			}
+		}
+		if ie, ok := f["inherit_env"]; ok {
+			c.InheritEnv = l.inheritEnv("capabilities."+k.Value+".inherit_env", ie)
+		}
+		if t, ok := f["timeout"]; ok {
+			d, err := time.ParseDuration(t.Value)
+			if err != nil || d <= 0 {
+				l.fail(t, "capabilities.%s.timeout must be a positive duration such as 30s", k.Value)
+			} else {
+				c.Timeout = d
+			}
+		}
+		l.cfg.Capabilities = append(l.cfg.Capabilities, c)
+	}
+}
+
+func (l *loader) faults(n *yaml.Node) {
+	n = resolveAlias(n)
+	if n.Kind != yaml.SequenceNode {
+		l.fail(n, "faults must be a list of fault definitions")
+		return
+	}
+	seen := map[string]bool{}
+	for _, item := range n.Content {
+		item = resolveAlias(item)
+		f := l.mapping(item, []string{"name", "env", "expect_fail"})
+		if f == nil {
+			continue
+		}
+		fl := &Fault{Env: map[string]string{}, Source: l.at(item)}
+		if nm, ok := f["name"]; ok {
+			fl.Name = nm.Value
+		}
+		if fl.Name == "" {
+			l.fail(item, "fault.name is required")
+		} else if !validIdent(fl.Name) {
+			l.fail(item, "fault name %q must contain only letters, digits, _ or -", fl.Name)
+		} else if seen[fl.Name] {
+			l.fail(item, "duplicate fault %q", fl.Name)
+		} else {
+			seen[fl.Name] = true
+		}
+		if e, ok := f["env"]; ok {
+			env, ok := l.value(e).(map[string]any)
+			if !ok {
+				l.fail(e, "fault %q: env must be a map of names to values", fl.Name)
+			}
+			for k, v := range env {
+				fl.Env[k] = fmt.Sprint(v)
+			}
+		}
+		if len(fl.Env) == 0 {
+			l.fail(item, "fault %q: env is required (the environment variables that inject the fault)", fl.Name)
+		}
+		if ef, ok := f["expect_fail"]; ok {
+			if err := ef.Decode(&fl.ExpectFail); err != nil {
+				l.fail(ef, "fault %q: expect_fail must be a list of scenario names", fl.Name)
+			}
+		}
+		l.cfg.Faults = append(l.cfg.Faults, fl)
+	}
+}
+
+func (l *loader) inheritEnv(field string, ie *yaml.Node) []string {
+	ie = resolveAlias(ie)
+	out := []string{}
+	if ie.Kind != yaml.SequenceNode {
+		l.fail(ie, "%s must be a list of variable names, e.g. [PATH, HOME]", field)
+		return out
+	}
+	for _, item := range ie.Content {
+		item = resolveAlias(item)
+		if _, err := path.Match(item.Value, ""); item.Kind != yaml.ScalarNode || item.Value == "" || err != nil {
+			l.fail(item, "%s: %q is not a variable name or pattern (use names, and * or ? as wildcards)", field, item.Value)
+			continue
+		}
+		out = append(out, item.Value)
+	}
+	return out
+}
+
+func decodeCommand(c *yaml.Node) []string {
+	c = resolveAlias(c)
+	switch c.Kind {
+	case yaml.SequenceNode:
+		out := make([]string, 0, len(c.Content))
+		for _, item := range c.Content {
+			out = append(out, resolveAlias(item).Value)
+		}
+		return out
+	case yaml.ScalarNode:
+		return strings.Fields(c.Value)
+	}
+	return nil
 }
 
 func (l *loader) types(n *yaml.Node) {
+	n = resolveAlias(n)
 	if n.Kind != yaml.MappingNode {
 		l.fail(n, "types must map type names to regular expressions")
 		return
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		k, v := n.Content[i], n.Content[i+1]
+		k, v := n.Content[i], resolveAlias(n.Content[i+1])
 		l.cfg.Types = append(l.cfg.Types, &ParamType{Name: k.Value, Regexp: v.Value, Source: l.at(k)})
 	}
 }
@@ -367,11 +722,13 @@ func (l *loader) types(n *yaml.Node) {
 var stepKeys = []string{"given", "when", "then", "step"}
 
 func (l *loader) steps(n *yaml.Node) {
+	n = resolveAlias(n)
 	if n.Kind != yaml.SequenceNode {
 		l.fail(n, "steps must be a list")
 		return
 	}
 	for _, item := range n.Content {
+		item = resolveAlias(item)
 		f := l.mapping(item, append(append([]string{}, stepKeys...), "params", "do"))
 		if f == nil {
 			continue
@@ -402,12 +759,14 @@ func (l *loader) steps(n *yaml.Node) {
 }
 
 func (l *loader) actions(n *yaml.Node) []*Action {
+	n = resolveAlias(n)
 	if n.Kind != yaml.SequenceNode {
 		l.fail(n, "do must be a list of actions, e.g. - http.request: {...}")
 		return nil
 	}
 	var out []*Action
 	for _, item := range n.Content {
+		item = resolveAlias(item)
 		if item.Kind != yaml.MappingNode || len(item.Content) != 2 {
 			l.fail(item, "each action is a map with exactly one key, the action name, e.g. - http.request: {...}")
 			continue

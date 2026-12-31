@@ -16,6 +16,7 @@ type Printer struct {
 	W           io.Writer
 	Cwd         string // paths are shown relative to it when possible
 	ProjectRoot string // report paths are relative to it
+	HasSUT      bool   // whether a sut participant ran
 }
 
 // Path shows a project-relative path ("file" or "file:line") relative to
@@ -55,15 +56,28 @@ func (p *Printer) Header(r *Report, scenarios int) {
 	fmt.Fprintf(p.W, "rapide %s · %s · %d scenario%s · seed %d\n", r.Version, p.Abs(r.Config), scenarios, plural(scenarios), r.Seed)
 }
 
-// SUTReady reports that the SUT answers.
-func (p *Printer) SUTReady(s *SUT) {
-	fmt.Fprintf(p.W, "sut       %s → %s ready in %s\n\n", p.Command(s.Command), s.URL, Duration(s.ReadyMS))
+// ParticipantReady reports that a managed participant started and is ready.
+func (p *Printer) ParticipantReady(pt *Participant) {
+	if pt.URL != "" {
+		fmt.Fprintf(p.W, "%-9s %s → %s ready in %s\n", pt.Name, p.Command(pt.Command), pt.URL, Duration(pt.ReadyMS))
+		return
+	}
+	fmt.Fprintf(p.W, "%-9s %s ready in %s\n", pt.Name, p.Command(pt.Command), Duration(pt.ReadyMS))
+}
+
+// Blank prints an empty separator line.
+func (p *Printer) Blank() {
+	fmt.Fprintln(p.W)
 }
 
 // ScenarioDone prints one line for a finished scenario.
 func (p *Printer) ScenarioDone(s *Scenario) {
 	word := map[string]string{Passed: "PASS", Failed: "FAIL", Skipped: "SKIP"}[s.Status]
-	fmt.Fprintf(p.W, "%s  %s (%s)\n", word, title(s), Duration(s.DurationMS))
+	suffix := ""
+	if len(s.Gaps) > 0 {
+		suffix = fmt.Sprintf(" [%d evidence gap%s]", len(s.Gaps), plural(len(s.Gaps)))
+	}
+	fmt.Fprintf(p.W, "%s  %s (%s)%s\n", word, title(s), Duration(s.DurationMS), suffix)
 }
 
 func title(s *Scenario) string {
@@ -104,32 +118,33 @@ func (p *Printer) Failure(s *Scenario, runDir string) string {
 				msg += "\n" + match.Summary(e.Mismatches)
 			}
 			row(e.Kind, msg)
-			if ex := e.Exchange; ex != nil {
-				req := ex.Method + " " + ex.URL
-				if ex.RequestBody != "" {
-					req += "  " + oneLine(ex.RequestBody, 300)
-				}
-				row("request", req)
-				if ex.Error != "" {
-					row("response", "none: "+ex.Error)
-				} else {
-					resp := fmt.Sprintf("%d in %s", ex.Status, Duration(ex.DurationMS))
-					if ex.ResponseBody != "" {
-						resp += "  " + oneLine(ex.ResponseBody, 500)
-					}
-					row("response", resp)
-				}
+			for _, item := range e.Evidence {
+				row(item.Label, item.Value)
 			}
 		}
+	} else if s.Assertions == 0 {
+		row("vacuous", "scenario evaluated 0 expectations (add a Then step or an expect: check)")
 	}
-	if len(s.SUTLog) == 0 {
-		row("sut log", "(no output while this scenario ran)")
-	} else {
-		tail := s.SUTLog
-		if len(tail) > 10 {
-			tail = tail[len(tail)-10:]
+	if len(s.Artifacts) > 0 {
+		paths := make([]string, len(s.Artifacts))
+		for i, a := range s.Artifacts {
+			paths[i] = p.Abs(filepath.Join(runDir, a))
 		}
-		row("sut log", strings.Join(tail, "\n"))
+		row("artifacts", strings.Join(paths, "\n"))
+	}
+	if len(s.Gaps) > 0 {
+		row("gaps", strings.Join(s.Gaps, "\n"))
+	}
+	if p.HasSUT {
+		if len(s.SUTLog) == 0 {
+			row("sut log", "(no output while this scenario ran)")
+		} else {
+			tail := s.SUTLog
+			if len(tail) > 10 {
+				tail = tail[len(tail)-10:]
+			}
+			row("sut log", strings.Join(tail, "\n"))
+		}
 	}
 	if s.Timeline != "" {
 		row("timeline", p.Abs(filepath.Join(runDir, s.Timeline)))
@@ -156,6 +171,9 @@ func (p *Printer) Footer(r *Report, runDir string) {
 		parts = append(parts, fmt.Sprintf("%d skipped", r.Summary.Skipped))
 	}
 	fmt.Fprintf(p.W, "\n%s (%d scenario%s) in %s\n", strings.Join(parts, ", "), r.Summary.Scenarios, plural(r.Summary.Scenarios), Duration(r.DurationMS))
+	if len(r.EvidenceGaps) > 0 {
+		fmt.Fprintf(p.W, "gaps      %s\n", strings.Join(r.EvidenceGaps, "; "))
+	}
 	fmt.Fprintf(p.W, "report    %s\n", p.Abs(filepath.Join(runDir, "report.json")))
 	if len(failed) > 0 {
 		targets := make([]string, len(failed))
@@ -188,26 +206,38 @@ func (p *Printer) RunError(e *RunError, runDir string) {
 			fmt.Fprintln(p.W)
 		}
 		fmt.Fprintf(p.W, "%s: nothing ran\n", e.Message)
-	case "sut":
-		fmt.Fprintf(p.W, "SUT FAILED  %s\n", e.Message)
+	case "sut", "participant":
+		heading := "SUT FAILED"
+		logLabel := "sut log"
+		logFile := "sut.log"
+		if e.Participant != "" && e.Participant != "sut" {
+			heading = "PARTICIPANT FAILED"
+			logLabel = e.Participant + " log"
+			logFile = e.Participant + ".log"
+		}
+		fmt.Fprintf(p.W, "%s  %s\n", heading, e.Message)
 		if e.Command != "" {
 			fmt.Fprintf(p.W, "  %-9s %s\n", "command", e.Command)
 		}
 		if len(e.SUTLog) > 0 {
-			fmt.Fprintf(p.W, "  %-9s %s\n", "sut log", e.SUTLog[0])
+			fmt.Fprintf(p.W, "  %-9s %s\n", logLabel, e.SUTLog[0])
 			for _, l := range e.SUTLog[1:] {
 				fmt.Fprintf(p.W, "  %-9s %s\n", "", l)
 			}
 		} else {
-			fmt.Fprintf(p.W, "  %-9s %s\n", "sut log", "(no output)")
+			fmt.Fprintf(p.W, "  %-9s %s\n", logLabel, "(no output)")
 		}
 		if runDir != "" {
-			fmt.Fprintf(p.W, "  %-9s %s\n", "log", p.Abs(filepath.Join(runDir, "sut.log")))
+			fmt.Fprintf(p.W, "  %-9s %s\n", "log", p.Abs(filepath.Join(runDir, logFile)))
 		}
 	default:
 		fmt.Fprintf(p.W, "CONFIG ERROR\n")
 		for _, pr := range e.Problems {
-			fmt.Fprintf(p.W, "  %s: %s\n", p.Path(pr.Source), pr.Message)
+			if pr.Source != "" {
+				fmt.Fprintf(p.W, "  %s: %s\n", p.Path(pr.Source), pr.Message)
+			} else {
+				fmt.Fprintf(p.W, "  %s\n", pr.Message)
+			}
 		}
 		if len(e.Problems) == 0 {
 			fmt.Fprintf(p.W, "  %s\n", e.Message)
@@ -221,11 +251,6 @@ func Duration(ms int64) string {
 		return fmt.Sprintf("%dms", ms)
 	}
 	return fmt.Sprintf("%.1fs", time.Duration(ms*int64(time.Millisecond)).Seconds())
-}
-
-func oneLine(s string, n int) string {
-	s = strings.Join(strings.Fields(s), " ")
-	return match.Truncate(s, n)
 }
 
 func plural(n int) string {

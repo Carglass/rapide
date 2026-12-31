@@ -1,6 +1,21 @@
 # System description of fakesut, the service rapide verifies itself against.
 version: 0
 
+participants:
+  webhook_sink:
+    command: [go, run, ./.rapide/mock/webhook]
+    inherit_env: [PATH, HOME, TMPDIR, "GO*"]
+    port: auto
+    env:
+      PORT: "{{ participants.webhook_sink.port }}"
+    ready:
+      path: /health
+      timeout: 120s
+
+proxies:
+  webhook:
+    target: "{{ participants.webhook_sink.url }}"
+
 sut:
   command: [go, run, .]
   # Only these variables come from the caller, so a FAKESUT_* setting left in a
@@ -9,9 +24,39 @@ sut:
   env:
     PORT: "{{ sut.port }}"
     FAKESUT_TOKEN: "{{ vars.token }}"
+    FAKESUT_WEBHOOK_URL: "{{ proxies.webhook.url }}/events"
   ready:
     path: /health
     timeout: 120s   # the first `go run` compiles fakesut
+
+capabilities:
+  receipt:
+    command: [go, run, ./.rapide/cap/receipt]
+    inherit_env: [PATH, HOME, TMPDIR, "GO*"]
+    timeout: 60s
+
+faults:
+  - name: wrong-status
+    env: { FAKESUT_BUGS: wrong-status }
+    expect_fail: ["A new order is pending with its total"]
+  - name: wrong-total
+    env: { FAKESUT_BUGS: wrong-total }
+    expect_fail: ["A new order is pending with its total"]
+  - name: never-confirm
+    env: { FAKESUT_BUGS: never-confirm }
+    expect_fail: ["An order is confirmed shortly after it is placed"]
+  - name: cancel-twice
+    env: { FAKESUT_BUGS: cancel-twice }
+    expect_fail: ["A cancelled order cannot be cancelled again"]
+  - name: skip-auth
+    env: { FAKESUT_BUGS: skip-auth }
+    expect_fail: ["Orders need a signed-in customer"]
+  - name: bad-receipt
+    env: { FAKESUT_BUGS: bad-receipt }
+    expect_fail: ["A signed binary order receipt is decoded and verified"]
+  - name: skip-webhook
+    env: { FAKESUT_BUGS: skip-webhook }
+    expect_fail: ["Order confirmation delivers a recorded outbound webhook"]
 
 vars:
   token: secret
@@ -102,3 +147,43 @@ steps:
     params: [error]
     do:
       - expect.response: { status: 422, body: { error: "{{ error }}" } }
+
+  - then: 'the signed receipt of {string} verifies for a total of {int}'
+    params: [customer, total]
+    do:
+      - receipt.inspect:
+          order_id: "{{ orders[customer].id }}"
+          token: "{{ token }}"
+          expect:
+            version: v1
+            order_id: "{{ orders[customer].id }}"
+            total: "{{ total }}"
+            signature_valid: true
+
+  - then: 'an order confirmation webhook is delivered for {string}'
+    params: [customer]
+    do:
+      - proxy.calls:
+          proxy: webhook
+          method: POST
+          path: /events
+          trace: true
+          expect:
+            count: 1
+            calls:
+              - status: 202
+                body:
+                  event: order.confirmed
+                  order_id: "{{ orders[customer].id }}"
+          within: 3s
+
+  - then: 'no confirmation webhook is delivered'
+    do:
+      - proxy.calls:
+          proxy: webhook
+          method: POST
+          path: /events
+          trace: true
+          expect:
+            count: 0
+          for: 400ms

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,47 +18,34 @@ import (
 	"github.com/Carglass/rapide/internal/match"
 )
 
-// Response is an HTTP response as expressions see it.
-type Response struct {
-	Status   int64
-	Headers  map[string]any // lower-case names
-	Body     any            // decoded JSON, or the text
-	Text     string
-	Exchange *Exchange
-}
-
-// Value is the response as the response variable exposes it.
-func (r *Response) Value() map[string]any {
-	return map[string]any{"status": r.Status, "headers": r.Headers, "body": r.Body, "text": r.Text}
-}
-
-// Exchange is one HTTP request and its response, kept as evidence.
-type Exchange struct {
-	Method          string            `json:"method"`
-	URL             string            `json:"url"`
-	RequestHeaders  map[string]string `json:"request_headers,omitempty"`
-	RequestBody     string            `json:"request_body,omitempty"`
-	Status          int               `json:"status,omitempty"`
-	ResponseHeaders map[string]string `json:"response_headers,omitempty"`
-	ResponseBody    string            `json:"response_body,omitempty"`
-	DurationMS      int64             `json:"duration_ms"`
-	Error           string            `json:"error,omitempty"`
-}
-
-// evidenceLimit caps the bodies kept in the timeline.
+// evidenceLimit caps request and response bodies kept in timeline evidence.
 const evidenceLimit = 64 << 10
 
-var client = &http.Client{
+var httpClient = &http.Client{
 	// The system under test is observed as it answers: redirects are not followed.
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-var expectKeys = []string{"status", "headers", "body"}
+var httpExpectKeys = []string{"status", "headers", "body", "text"}
 
 func init() {
-	register(&Spec{
-		Name: "http.request",
-		Keys: []string{"method", "path", "url", "query", "headers", "bearer", "json", "body", "timeout", "expect", "within", "save"},
+	registerBuiltin(&Spec{
+		Name:        "http.request",
+		Source:      "bundled",
+		Description: "Send an HTTP request and return {status, headers, body, text} as an observation",
+		Observes:    true,
+		Returns:     "{ status: int, headers: map<string,string>, body: any, text: string }",
+		Params: []ParamSpec{
+			{Name: "method", Type: "string", Description: "HTTP method (default GET)"},
+			{Name: "path", Type: "string", Description: "Path on the sut participant, starting with /"},
+			{Name: "url", Type: "string", Description: "Full URL (mutually exclusive with path)"},
+			{Name: "query", Type: "object", Description: "Query parameters map"},
+			{Name: "headers", Type: "object", Description: "HTTP headers map"},
+			{Name: "bearer", Type: "string", Description: "Bearer token (sets Authorization header)"},
+			{Name: "json", Type: "any", Description: "JSON request body"},
+			{Name: "body", Type: "string", Description: "Raw text request body"},
+			{Name: "timeout", Type: "duration", Description: "Per-attempt timeout (default 10s)"},
+		},
 		Validate: func(p map[string]any) error {
 			_, hasPath := p["path"]
 			_, hasURL := p["url"]
@@ -72,51 +60,54 @@ func init() {
 			if hasJSON && hasBody {
 				return fmt.Errorf("give json or body, not both")
 			}
-			if _, ok := p["within"]; ok {
-				if _, ok := p["expect"]; !ok {
-					return fmt.Errorf("within repeats the request until expect passes, so it needs expect")
-				}
-			}
-			if err := literalDuration("within", p["within"]); err != nil {
-				return err
-			}
-			if err := literalDuration("timeout", p["timeout"]); err != nil {
-				return err
-			}
-			if err := validateExpect(p["expect"]); err != nil {
-				return fmt.Errorf("expect: %w", err)
-			}
-			if s, ok := p["save"]; ok {
-				if _, ok := s.(map[string]any); !ok {
-					return fmt.Errorf("save maps variable names to values, e.g. save: { order: \"{{ response.body }}\" }")
-				}
-			}
-			return nil
+			return literalDuration("timeout", p["timeout"])
 		},
-		Run: httpRequest,
+		ValidateExpect:     validateHTTPExpect,
+		Normalize:          normalizeHTTPExpect,
+		SanitizeMismatches: sanitizeHTTPMismatches,
+		Observe:            httpObserve,
 	})
-	register(&Spec{
-		Name:     "expect.response",
-		Keys:     expectKeys,
-		Validate: func(p map[string]any) error { return validateExpect(p) },
+
+	registerBuiltin(&Spec{
+		Name:        "expect.response",
+		Source:      "bundled",
+		Description: "Check the last HTTP observation against {status, headers, body, text}",
+		Params: []ParamSpec{
+			{Name: "status", Type: "int", Description: "Expected HTTP status code or matcher"},
+			{Name: "headers", Type: "object", Description: "Expected HTTP response headers (case-insensitive keys)"},
+			{Name: "body", Type: "any", Description: "Expected JSON subset or text matcher"},
+			{Name: "text", Type: "string", Description: "Expected raw response text or matcher"},
+		},
+		Validate: func(p map[string]any) error { return validateHTTPExpect(p) },
 		Run: func(_ context.Context, sc Scenario, p map[string]any) error {
-			resp := sc.Response()
-			if resp == nil {
+			obs, ev := sc.ObservationByAlias("response")
+			if obs == nil {
 				return fmt.Errorf("there is no response to check yet: expect.response checks the last http.request")
 			}
 			expected, err := sc.Eval(map[string]any(p))
 			if err != nil {
 				return err
 			}
-			if ms := compareResponse(expected, resp); len(ms) > 0 {
-				return &Failure{Message: "response did not match", Mismatches: ms, Exchange: resp.Exchange}
+			expected = normalizeHTTPExpect(expected)
+			sc.RecordAssertion(AssertionRecord{
+				Action:          "expect.response",
+				Expected:        expected,
+				Actual:          obs,
+				ExpectRaw:       map[string]any(p),
+				Alias:           "response",
+				RebindOnlyAlias: true,
+				Normalize:       normalizeHTTPExpect,
+			})
+			if ms := match.Match("$", expected, obs); len(ms) > 0 {
+				ms = sc.SanitizeMismatches(ms, obs)
+				return &Failure{Kind: "assertion", Message: "response did not match", Mismatches: ms, Evidence: ev}
 			}
 			return nil
 		},
 	})
 }
 
-func validateExpect(raw any) error {
+func validateHTTPExpect(raw any) error {
 	if raw == nil {
 		return nil
 	}
@@ -125,86 +116,76 @@ func validateExpect(raw any) error {
 	}
 	m, ok := raw.(map[string]any)
 	if !ok {
-		return fmt.Errorf("expected a map with status, headers and/or body")
+		return fmt.Errorf("expected a map with status, headers, body and/or text")
 	}
 	for k := range m {
-		if !contains(expectKeys, k) {
-			return fmt.Errorf("unknown key %q (expected status, headers or body)", k)
+		if !contains(httpExpectKeys, k) {
+			return fmt.Errorf("unknown key %q (expected status, headers, body or text)", k)
 		}
 	}
 	return nil
 }
 
-func httpRequest(ctx context.Context, sc Scenario, p map[string]any) error {
-	req, err := buildRequest(sc, p)
-	if err != nil {
-		return err
+func normalizeHTTPExpect(expected any) any {
+	m, ok := expected.(map[string]any)
+	if !ok {
+		return expected
 	}
-	timeout, err := duration(sc, p["timeout"], 10*time.Second)
-	if err != nil {
-		return fmt.Errorf("timeout: %w", err)
-	}
-	within, err := duration(sc, p["within"], 0)
-	if err != nil {
-		return fmt.Errorf("within: %w", err)
-	}
-	expectRaw, hasExpect := p["expect"]
-
-	deadline := time.Now().Add(within)
-	interval := 50 * time.Millisecond
-	for attempt := 1; ; attempt++ {
-		resp, ex, sendErr := send(ctx, req, timeout)
-		sc.Record("http", ex)
-		var mismatches []match.Mismatch
-		if sendErr == nil {
-			sc.SetResponse(resp)
-			if hasExpect {
-				expected, err := sc.Eval(expectRaw)
-				if err != nil {
-					return err
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "headers" {
+			if h, isMap := v.(map[string]any); isMap {
+				lower := make(map[string]any, len(h))
+				for name, val := range h {
+					lower[strings.ToLower(name)] = val
 				}
-				mismatches = compareResponse(expected, resp)
-			}
-			if len(mismatches) == 0 {
-				if save, ok := p["save"].(map[string]any); ok {
-					return saveAll(sc, save)
-				}
-				return nil
+				v = lower
 			}
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if within > 0 && time.Now().Before(deadline) {
-			// Keep trying until the deadline, with a last attempt right at it.
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(min(interval, time.Until(deadline))):
-			}
-			interval = min(interval*3/2, 500*time.Millisecond)
-			continue
-		}
-		msg := "response did not match"
-		if sendErr != nil {
-			msg = fmt.Sprintf("%s %s failed: %v", ex.Method, ex.URL, sendErr)
-		}
-		if within > 0 {
-			msg = fmt.Sprintf("%s, still after %s (%d attempts)", msg, within, attempt)
-		}
-		return &Failure{Message: msg, Mismatches: mismatches, Exchange: ex}
+		out[k] = v
 	}
+	return out
 }
 
-type request struct {
+type httpRequestSpec struct {
 	method  string
 	url     string
+	path    string
 	headers http.Header
 	body    []byte
 }
 
-func buildRequest(sc Scenario, p map[string]any) (*request, error) {
-	r := &request{method: "GET", headers: http.Header{}}
+func httpObserve(ctx context.Context, sc Scenario, p map[string]any) (*Result, error) {
+	req, err := buildHTTPRequest(sc, p)
+	if err != nil {
+		return nil, err
+	}
+	timeout, err := duration(sc, p["timeout"], 10*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("timeout: %w", err)
+	}
+	obs, rawHeader, ev, eventData, sendErr := sendHTTP(ctx, req, timeout)
+	res := &Result{
+		Observation:        obs,
+		Alias:              "response",
+		Events:             []Event{{Kind: "http", Data: eventData}},
+		Evidence:           ev,
+		SanitizeMismatches: makeHTTPSanitizer(req.headers, rawHeader),
+	}
+	if req.path != "" {
+		res.Coverage = []CoveragePoint{{Surface: "http", ID: req.method + " " + req.path}}
+	}
+	if sendErr != nil {
+		return res, &ObserveError{
+			Err:      fmt.Errorf("%s %s failed: %w", req.method, req.url, sendErr),
+			Evidence: ev,
+		}
+	}
+	return res, nil
+}
+
+func buildHTTPRequest(sc Scenario, p map[string]any) (*httpRequestSpec, error) {
+	r := &httpRequestSpec{method: "GET", headers: http.Header{}}
 	if raw, ok := p["method"]; ok {
 		v, err := evalString(sc, raw, "method")
 		if err != nil {
@@ -220,13 +201,21 @@ func buildRequest(sc Scenario, p map[string]any) (*request, error) {
 		if !strings.HasPrefix(path, "/") {
 			return nil, fmt.Errorf("path must start with /, got %q", path)
 		}
-		r.url = strings.TrimSuffix(sc.SUTURL(), "/") + path
+		sutBase, err := resolveSUTURL(sc)
+		if err != nil {
+			return nil, err
+		}
+		r.path = path
+		r.url = strings.TrimSuffix(sutBase, "/") + path
 	} else {
 		u, err := evalString(sc, p["url"], "url")
 		if err != nil {
 			return nil, err
 		}
 		r.url = u
+		if parsed, err := url.Parse(u); err == nil {
+			r.path = parsed.Path
+		}
 	}
 	if raw, ok := p["query"]; ok {
 		v, err := sc.Eval(raw)
@@ -278,6 +267,9 @@ func buildRequest(sc Scenario, p map[string]any) (*request, error) {
 		}
 		r.headers.Set("Authorization", "Bearer "+token)
 	}
+	if tp := sc.Context().Traceparent; tp != "" && r.headers.Get("Traceparent") == "" {
+		r.headers.Set("Traceparent", tp)
+	}
 	if raw, ok := p["json"]; ok {
 		v, err := sc.Eval(raw)
 		if err != nil {
@@ -309,48 +301,120 @@ func buildRequest(sc Scenario, p map[string]any) (*request, error) {
 	return r, nil
 }
 
-func send(ctx context.Context, r *request, timeout time.Duration) (*Response, *Exchange, error) {
-	ex := &Exchange{Method: r.method, URL: r.url, RequestHeaders: flatten(r.headers, true), RequestBody: limit(string(r.body))}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+func resolveSUTURL(sc Scenario) (string, error) {
+	if sutMap := sc.Context().SUT; sutMap != nil {
+		if u, ok := sutMap["url"].(string); ok && u != "" {
+			return u, nil
+		}
+	}
+	if sutMap, ok := sc.Context().Participants["sut"].(map[string]any); ok {
+		if u, ok := sutMap["url"].(string); ok && u != "" {
+			return u, nil
+		}
+	}
+	return "", fmt.Errorf("http.request with path: requires a sut participant with a URL (or pass url:)")
+}
+
+func sendHTTP(ctx context.Context, r *httpRequestSpec, timeout time.Duration) (map[string]any, http.Header, []EvidenceItem, map[string]any, error) {
+	reqHeaders := flattenHeaders(r.headers, true)
+	reqBody := limitBody(string(r.body))
+	reqLine := r.method + " " + r.url
+	if reqBody != "" {
+		reqLine += "  " + oneLine(reqBody, 300)
+	}
+	eventData := map[string]any{
+		"method":          r.method,
+		"url":             r.url,
+		"request_headers": reqHeaders,
+	}
+	if reqBody != "" {
+		eventData["request_body"] = reqBody
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, r.method, r.url, bytes.NewReader(r.body))
+	req, err := http.NewRequestWithContext(reqCtx, r.method, r.url, bytes.NewReader(r.body))
 	if err != nil {
-		ex.Error = err.Error()
-		return nil, ex, err
+		eventData["error"] = err.Error()
+		ev := []EvidenceItem{
+			{Label: "request", Value: reqLine},
+			{Label: "response", Value: "none: " + err.Error()},
+		}
+		return nil, nil, ev, eventData, err
 	}
 	req.Header = r.headers.Clone()
 	start := time.Now()
-	res, err := client.Do(req)
+	res, err := httpClient.Do(req)
 	if err != nil {
-		ex.DurationMS = time.Since(start).Milliseconds()
+		dur := time.Since(start).Milliseconds()
+		eventData["duration_ms"] = dur
 		err = unwrapURLError(err)
 		if errors.Is(err, context.DeadlineExceeded) {
-			err = fmt.Errorf("no response within %s", timeout)
+			if ctx.Err() == context.DeadlineExceeded {
+				err = deadlineErr("no response before deadline")
+			} else {
+				err = fmt.Errorf("no response within %s", timeout)
+			}
 		}
-		ex.Error = err.Error()
-		return nil, ex, err
+		eventData["error"] = err.Error()
+		ev := []EvidenceItem{
+			{Label: "request", Value: reqLine},
+			{Label: "response", Value: "none: " + err.Error()},
+		}
+		return nil, nil, ev, eventData, err
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(res.Body)
-	ex.DurationMS = time.Since(start).Milliseconds()
+	dur := time.Since(start).Milliseconds()
+	eventData["duration_ms"] = dur
 	if err != nil {
-		ex.Error = err.Error()
-		return nil, ex, err
+		if errors.Is(err, context.DeadlineExceeded) {
+			if ctx.Err() == context.DeadlineExceeded {
+				err = deadlineErr("no response before deadline")
+			} else {
+				err = fmt.Errorf("no response within %s", timeout)
+			}
+		}
+		eventData["error"] = err.Error()
+		ev := []EvidenceItem{
+			{Label: "request", Value: reqLine},
+			{Label: "response", Value: "none: " + err.Error()},
+		}
+		return nil, res.Header, ev, eventData, err
 	}
-	ex.Status = res.StatusCode
-	ex.ResponseHeaders = flatten(res.Header, false)
-	ex.ResponseBody = limit(string(data))
+	// Redact sensitive response headers in persisted timeline events while keeping
+	// raw headers in the observation so scenarios can round-trip Set-Cookie, etc.
+	redactedRespHeaders := flattenHeaders(res.Header, true)
+	rawRespHeaders := flattenHeaders(res.Header, false)
+	respBody := limitBody(string(data))
+	eventData["status"] = res.StatusCode
+	eventData["response_headers"] = redactedRespHeaders
+	if respBody != "" {
+		eventData["response_body"] = respBody
+	}
 
-	resp := &Response{Status: int64(res.StatusCode), Headers: map[string]any{}, Text: string(data), Exchange: ex}
-	for k, v := range ex.ResponseHeaders {
-		resp.Headers[k] = v
+	headersAny := make(map[string]any, len(rawRespHeaders))
+	for k, v := range rawRespHeaders {
+		headersAny[k] = v
 	}
-	resp.Body = decodeBody(res.Header.Get("Content-Type"), data)
-	return resp, ex, nil
+	obs := map[string]any{
+		"status":  int64(res.StatusCode),
+		"headers": headersAny,
+		"body":    decodeHTTPBody(res.Header.Get("Content-Type"), data),
+		"text":    string(data),
+	}
+	respLine := fmt.Sprintf("%d in %s", res.StatusCode, formatDurationMS(dur))
+	if respBody != "" {
+		respLine += "  " + oneLine(respBody, 500)
+	}
+	ev := []EvidenceItem{
+		{Label: "request", Value: reqLine},
+		{Label: "response", Value: respLine},
+	}
+	return obs, res.Header, ev, eventData, nil
 }
 
-// decodeBody parses JSON bodies; anything else stays text.
-func decodeBody(contentType string, data []byte) any {
+func decodeHTTPBody(contentType string, data []byte) any {
 	trimmed := bytes.TrimSpace(data)
 	looksJSON := len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
 	if strings.Contains(contentType, "json") || looksJSON {
@@ -359,65 +423,6 @@ func decodeBody(contentType string, data []byte) any {
 		}
 	}
 	return string(data)
-}
-
-// DecodeJSON decodes JSON with integers as int64 and other numbers as float64.
-func DecodeJSON(data []byte) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
-	}
-	if dec.More() {
-		return nil, fmt.Errorf("unexpected data after the JSON value")
-	}
-	return numbers(v), nil
-}
-
-func numbers(v any) any {
-	switch x := v.(type) {
-	case json.Number:
-		if i, err := x.Int64(); err == nil {
-			return i
-		}
-		f, _ := x.Float64()
-		return f
-	case map[string]any:
-		for k, item := range x {
-			x[k] = numbers(item)
-		}
-	case []any:
-		for i, item := range x {
-			x[i] = numbers(item)
-		}
-	}
-	return v
-}
-
-// compareResponse matches an expectation {status, headers, body} against a response.
-func compareResponse(expected any, resp *Response) []match.Mismatch {
-	exp, ok := expected.(map[string]any)
-	if !ok {
-		return []match.Mismatch{{Path: "$", Expected: "a map with status, headers and/or body", Actual: match.Format(expected)}}
-	}
-	actual := map[string]any{"status": resp.Status, "headers": resp.Headers, "body": resp.Body}
-	var out []match.Mismatch
-	for _, k := range expectKeys {
-		v, ok := exp[k]
-		if !ok {
-			continue
-		}
-		if h, isMap := v.(map[string]any); k == "headers" && isMap {
-			lower := map[string]any{}
-			for name, val := range h {
-				lower[strings.ToLower(name)] = val
-			}
-			v = lower
-		}
-		out = append(out, match.Match("$."+k, v, actual[k])...)
-	}
-	return out
 }
 
 func evalString(sc Scenario, raw any, name string) (string, error) {
@@ -452,9 +457,250 @@ func noMatchers(v any, where string) error {
 	return nil
 }
 
-// flatten turns headers into lower-case names with joined values. Credentials
-// are shortened when redact is set, so evidence can be shared safely.
-func flatten(h http.Header, redact bool) map[string]string {
+// deadlineErr preserves context.DeadlineExceeded in the error chain while
+// keeping a concise user-facing message.
+type deadlineErr string
+
+func (e deadlineErr) Error() string { return string(e) }
+func (e deadlineErr) Unwrap() error { return context.DeadlineExceeded }
+
+func isSensitiveHTTPHeader(lowerName string) bool {
+	switch lowerName {
+	case "authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "api-key":
+		return true
+	}
+	return false
+}
+
+// makeHTTPSanitizer returns a composable, idempotent mismatch sanitizer that
+// redacts sensitive header leaf paths ($.headers.<name>) and any raw sensitive
+// header values (full, per-header before flattening, Authorization bearer token,
+// cookie name=value & bare value, Go-quoted, JSON-escaped, and match.Truncate-cut
+// prefixes) captured from request and response headers. It never rebuilds
+// m.Actual from raw obs, so composing sanitizers across multiple observations
+// cannot undo earlier redactions.
+func makeHTTPSanitizer(headerSets ...http.Header) func([]match.Mismatch, any) []match.Mismatch {
+	var secrets [][2]string
+	seen := map[string]bool{}
+	addSecret := func(raw string) {
+		if raw == "" || seen[raw] {
+			return
+		}
+		red := Redact(raw)
+		if red == raw {
+			return
+		}
+		seen[raw] = true
+		secrets = append(secrets, [2]string{raw, red})
+	}
+	for _, rawHeader := range headerSets {
+		for k, vals := range rawHeader {
+			lk := strings.ToLower(k)
+			if !isSensitiveHTTPHeader(lk) || len(vals) == 0 {
+				continue
+			}
+			// Register both the flattened comma-joined value and each individual
+			// header line (preserving multiple Set-Cookie boundaries).
+			// For Set-Cookie, RFC 6265 places cookie-name=cookie-value in the first
+			// semicolon-delimited segment only; subsequent segments are attributes
+			// (Path, Domain, Expires, etc.) and must not be registered as secrets.
+			addSecret(strings.Join(vals, ", "))
+			for _, raw := range vals {
+				addSecret(raw)
+				if lk == "authorization" || lk == "proxy-authorization" {
+					if _, token, ok := strings.Cut(strings.TrimSpace(raw), " "); ok {
+						token = strings.TrimSpace(token)
+						if len(token) > 12 {
+							addSecret(token)
+						}
+					}
+				} else if lk == "set-cookie" {
+					first, _, _ := strings.Cut(raw, ";")
+					first = strings.TrimSpace(first)
+					if eq := strings.IndexByte(first, '='); eq > 0 {
+						val := strings.TrimSpace(first[eq+1:])
+						if len(val) > 12 {
+							addSecret(first)
+							addSecret(val)
+						}
+					}
+				} else if lk == "cookie" {
+					for _, part := range strings.Split(raw, ";") {
+						part = strings.TrimSpace(part)
+						if eq := strings.IndexByte(part, '='); eq > 0 {
+							val := strings.TrimSpace(part[eq+1:])
+							if len(val) > 12 {
+								addSecret(part)
+								addSecret(val)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	// Replace longer secrets first so full headers win over bare cookie values.
+	sort.Slice(secrets, func(i, j int) bool {
+		if len(secrets[i][0]) != len(secrets[j][0]) {
+			return len(secrets[i][0]) > len(secrets[j][0])
+		}
+		return secrets[i][0] < secrets[j][0]
+	})
+	return func(ms []match.Mismatch, curObs any) []match.Mismatch {
+		out := make([]match.Mismatch, len(ms))
+		copy(out, ms)
+		// Run exact/escaped/truncated secret-text redaction before path-based
+		// leaf redaction so captured secrets preserve their true full length.
+		for i := range out {
+			for _, pair := range secrets {
+				out[i].Path = redactSecretText(out[i].Path, pair[0], pair[1])
+				out[i].Actual = redactSecretText(out[i].Actual, pair[0], pair[1])
+				out[i].Expected = redactSecretText(out[i].Expected, pair[0], pair[1])
+				out[i].Reason = redactSecretText(out[i].Reason, pair[0], pair[1])
+			}
+		}
+		return sanitizeHTTPMismatches(out, curObs)
+	}
+}
+
+// redactSecretText replaces raw (plus its Go-quoted and JSON-escaped forms and
+// any match.Truncate-cut prefix ending in "…(<n> more bytes)") with red.
+// Idempotent across all header formats, including scheme-prefixed auth tokens.
+func redactSecretText(text, raw, red string) string {
+	if text == "" || raw == "" {
+		return text
+	}
+	text = replaceRawOrTruncated(text, raw, red)
+	if sq := strconv.Quote(raw); len(sq) >= 2 {
+		sqInner := sq[1 : len(sq)-1]
+		if sqInner != raw {
+			redSq := strconv.Quote(red)
+			redInner := redSq[1 : len(redSq)-1]
+			text = replaceRawOrTruncated(text, sqInner, redInner)
+		}
+	}
+	if jb, err := json.Marshal(raw); err == nil && len(jb) >= 2 {
+		jsonInner := string(jb[1 : len(jb)-1])
+		if jsonInner != raw {
+			redInner := red
+			if rjb, err := json.Marshal(red); err == nil && len(rjb) >= 2 {
+				redInner = string(rjb[1 : len(rjb)-1])
+			}
+			text = replaceRawOrTruncated(text, jsonInner, redInner)
+		}
+	}
+	return text
+}
+
+func replaceRawOrTruncated(text, secret, red string) string {
+	text = strings.ReplaceAll(text, secret, red)
+	// Handle strings/maps truncated by match.Format (ending with "…(<n> more bytes)").
+	if len(secret) < 13 || !strings.Contains(text, " more bytes)") {
+		return text
+	}
+	anchor := secret[:min(len(secret), 13)]
+	var b strings.Builder
+	i := 0
+	changed := false
+	for i < len(text) {
+		idx := strings.Index(text[i:], anchor)
+		if idx < 0 {
+			b.WriteString(text[i:])
+			break
+		}
+		pos := i + idx
+		b.WriteString(text[i:pos])
+		matched := 0
+		for pos+matched < len(text) && matched < len(secret) && text[pos+matched] == secret[matched] {
+			matched++
+		}
+		if matched >= 13 {
+			if suffixLen := matchTruncateSuffix(text[pos+matched:]); suffixLen > 0 {
+				b.WriteString(red)
+				i = pos + matched + suffixLen
+				changed = true
+				continue
+			}
+		}
+		b.WriteString(anchor)
+		i = pos + len(anchor)
+	}
+	if !changed {
+		return text
+	}
+	return b.String()
+}
+
+// matchTruncateSuffix returns the byte length of a leading match.Truncate
+// marker ("…(<digits> more bytes)"), or 0 if s does not begin with one.
+func matchTruncateSuffix(s string) int {
+	const prefix = "…("
+	const suffix = " more bytes)"
+	if !strings.HasPrefix(s, prefix) {
+		return 0
+	}
+	i := len(prefix)
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+		digits++
+	}
+	if digits == 0 || !strings.HasPrefix(s[i:], suffix) {
+		return 0
+	}
+	return i + len(suffix)
+}
+
+// sanitizeHTTPMismatches redacts sensitive leaf header paths ($.headers.<name>)
+// in-place without rebuilding whole-object m.Actual from raw obs.
+func sanitizeHTTPMismatches(ms []match.Mismatch, _ any) []match.Mismatch {
+	out := make([]match.Mismatch, len(ms))
+	for i, m := range ms {
+		if strings.HasPrefix(m.Path, "$.headers.") {
+			hdr := strings.ToLower(strings.TrimPrefix(m.Path, "$.headers."))
+			if isSensitiveHTTPHeader(hdr) {
+				m.Actual = redactQuoted(m.Actual)
+				m.Expected = redactQuoted(m.Expected)
+			}
+		}
+		out[i] = m
+	}
+	return out
+}
+
+func redactQuoted(s string) string {
+	if u, err := strconv.Unquote(s); err == nil {
+		if isAlreadyRedacted(u) {
+			return s
+		}
+		return strconv.Quote(Redact(u))
+	}
+	return s
+}
+
+// isAlreadyRedacted reports whether s ends with Redact's "…(<digits> chars)"
+// marker (distinguishing it from match.Truncate's "…(<digits> more bytes)").
+func isAlreadyRedacted(s string) bool {
+	if !strings.HasSuffix(s, " chars)") {
+		return false
+	}
+	idx := strings.LastIndex(s, "…(")
+	if idx < 0 {
+		return false
+	}
+	digits := s[idx+len("…(") : len(s)-len(" chars)")]
+	if len(digits) == 0 {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func flattenHeaders(h http.Header, redact bool) map[string]string {
 	if len(h) == 0 {
 		return nil
 	}
@@ -462,7 +708,7 @@ func flatten(h http.Header, redact bool) map[string]string {
 	for k, v := range h {
 		name := strings.ToLower(k)
 		val := strings.Join(v, ", ")
-		if redact && (name == "authorization" || name == "cookie" || name == "proxy-authorization") {
+		if redact && isSensitiveHTTPHeader(name) {
 			val = Redact(val)
 		}
 		out[name] = val
@@ -470,27 +716,23 @@ func flatten(h http.Header, redact bool) map[string]string {
 	return out
 }
 
-// Redact keeps the start of a long credential so evidence shows which one
-// was used without disclosing it.
-func Redact(v string) string {
-	scheme, token, found := strings.Cut(v, " ")
-	if !found {
-		scheme, token = "", v
-	}
-	if len(token) > 12 {
-		token = token[:8] + fmt.Sprintf("…(%d chars)", len(token))
-	}
-	if scheme == "" {
-		return token
-	}
-	return scheme + " " + token
-}
-
-func limit(s string) string {
+func limitBody(s string) string {
 	if len(s) <= evidenceLimit {
 		return s
 	}
 	return match.Truncate(s, evidenceLimit)
+}
+
+func oneLine(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	return match.Truncate(s, n)
+}
+
+func formatDurationMS(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	return fmt.Sprintf("%.1fs", time.Duration(ms*int64(time.Millisecond)).Seconds())
 }
 
 func unwrapURLError(err error) error {

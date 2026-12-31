@@ -1,9 +1,13 @@
-rapide <version> · .rapide/rapide.yaml · 9 scenarios · seed 1
+rapide <version> · .rapide/rapide.yaml · 12 scenarios · seed 1
+webhook_sink go run ./.rapide/mock/webhook → http://127.0.0.1:<port> ready in <time>
 sut       go run . → http://127.0.0.1:<port> ready in <time>
 
 PASS  Access › Orders need a signed-in customer (<time>)
 PASS  Built-in steps › The health endpoint answers (<time>)
 PASS  Built-in steps › Matchers check the shape of a response (<time>)
+PASS  Malleable capabilities and recording proxies › A signed binary order receipt is decoded and verified (<time>)
+PASS  Malleable capabilities and recording proxies › Order confirmation delivers a recorded outbound webhook (<time>)
+PASS  Malleable capabilities and recording proxies › A cancelled order emits no confirmation webhook (<time>)
 PASS  Orders › A new order is pending with its total (<time>)
 PASS  Orders › An order is confirmed shortly after it is placed (<time>)
 FAIL  Orders › A cancelled order cannot be cancelled again (<time>)
@@ -14,16 +18,16 @@ PASS  Orders › Invalid orders are rejected (example on line 33) (<time>)
 FAIL  Orders › A cancelled order cannot be cancelled again
   scenario  .rapide/features/orders.feature:14
   step      Then cancelling the order of "Ada" again is refused with "order already cancelled"  (.rapide/features/orders.feature:17)
-  defined   .rapide/rapide.yaml:71  cancelling the order of {string} again is refused with {string}
-  action    http.request  (.rapide/rapide.yaml:74)
-  assertion response did not match
-            $.status: expected 409, got 200
+  defined   .rapide/rapide.yaml:116  cancelling the order of {string} again is refused with {string}
+  action    http.request  (.rapide/rapide.yaml:119)
+  assertion observation did not match
             $.body.error: expected "order already cancelled", got nothing (key is missing)
-  request   POST http://127.0.0.1:<port>/orders/ord-4/cancel
-  response  200 in <time>  {"id":"ord-4","customer":"Ada-1rmf7cn9","sku":"pen","qty":1,"total":150,"status":"cancelled"}
+            $.status: expected 409, got 200
+  request   POST http://127.0.0.1:<port>/orders/ord-7/cancel
+  response  200 in <time>  {"id":"ord-7","customer":"Ada-1rmf7cn9","sku":"pen","qty":1,"total":150,"status":"cancelled"}
   sut log   (no output while this scenario ran)
-  timeline  <out>/<run>/scenarios/06-orders-a-cancelled-order-cannot-be-cancelled-again/timeline.jsonl
+  timeline  <out>/<run>/scenarios/09-orders-a-cancelled-order-cannot-be-cancelled-again/timeline.jsonl
 
-8 passed, 1 failed (9 scenarios) in <time>
+11 passed, 1 failed (12 scenarios) in <time>
 report    <out>/<run>/report.json
 rerun     rapide run --seed 1 .rapide/features/orders.feature:14

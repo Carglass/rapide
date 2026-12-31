@@ -1,323 +1,127 @@
-# rapide: prototype design
+# rapide: architecture & design
 
-Status: milestones 1 and 2 are built (see [Prototype milestones](#prototype-milestones)). Sections about later milestones describe the intended design and may change.
+Status: **Milestone 2.5 (malleable core)** is built and verified against `fakesut`.
 
-## Purpose
+## Vision: Malleable World, Unbendable Verdict
 
-rapide tests a backend service end to end as a black box. It builds the world around the service (Given), triggers it (When), observes the side effects (Then) and saves the evidence.
+rapide is a black-box verifier designed for AI agents verifying their own work and humans reviewing specifications in pull requests.
 
-Its main users are AI agents that need to verify their own changes. Humans come second: they review the scenarios in pull requests and discuss them across teams. Three requirements follow:
+Every non-trivial project quickly hits domain-specific verification needs that no fixed built-in catalog can anticipate — SDK-heavy clients (e.g. a patient wallet), stateful mocks (e.g. OIDC), custom binary encodings, build/conformance/bundle checks, or bespoke buses. Rather than growing a closed, protocol-by-protocol DSL, rapide adopts the **malleable software** model with a **hard line on verifier integrity**:
 
-- **Fast and hermetic.** A run starts from nothing, needs no shared environment and fits a CI job.
-- **Precise failures.** A failing step says what was expected, what happened, and where the evidence is, in a form an agent can act on without rerunning anything.
-- **Self-verifying.** rapide proves its own behaviour against a fake service in this repository, so an agent working on rapide can check its work with one command.
-- **Familiar formats.** Wherever rapide needs a syntax, it uses one agents already know well: Gherkin, Cucumber Expressions, CEL, YAML, JUnit. It invents no syntax of its own, so agents write correct suites on the first try.
+- **The world is clay (`.rapide/`).** Projects and their agents shape how rapide acts and observes — in any language, using the project's own SDKs and toolchains — committed directly into the repository.
+- **The judge is stone (the Go kernel).** rapide's single static binary owns process lifecycles, isolation, expectations, retries, quiet windows, vacuity checks, uniform evidence, provenance hashing, and fault-sensitivity proofs.
+- **Hard-line contract:** capabilities return **observations**, never `passed` verdicts. An agent can reshape how rapide drives and observes a system, but cannot silently weaken what green means.
 
-## Decisions
+Four design principles follow:
 
-| Area | Decision |
-|---|---|
-| Implementation | Go, released as one static binary. Open source, released with goreleaser and a GitHub Action. |
-| Platforms | Linux CI runners and Linux or macOS developer machines. Docker (Engine, Desktop, OrbStack, Colima) and Podman must all work. |
-| SUT launch | A local command, one or more Docker images, or a docker-compose file. |
-| System description | Declarative YAML that maps domain sentences to built-in actions. A small set of generic built-in steps is also available for quick starts and debugging. |
-| Step patterns | [Cucumber Expressions](https://github.com/cucumber/cucumber-expressions), with custom parameter types. |
-| Expressions | [CEL](https://cel.dev) (`cel-go`) inside `{{ }}`. One language for templating, extracting values from responses and matching. |
-| World | rapide runs HTTP dependencies as mocks it records. Postgres and Kafka run as real containers that rapide seeds and inspects. |
-| Containers | [testcontainers-go](https://golang.testcontainers.org), with its Postgres, Redpanda and compose modules. |
-| Routing to mocks | In Docker mode, mocks answer under the real hostnames through network aliases. In local mode, rapide injects env vars such as `PAYMENTS_URL=http://127.0.0.1:<port>`. |
-| v1 protocols | HTTP/REST and webhooks in both directions, Kafka, Postgres. gRPC and MySQL come later. |
-| Unmatched outbound calls | Strict: rapide answers 501 and fails the scenario. A dependency can be marked lenient or given a default response. |
-| Fault injection | Not in v1. |
-| Parallelism | One shared SUT per run. Outbound traffic is attributed to scenarios through the `traceparent` the SUT propagates. Scenarios run serially until the system description declares that propagation. |
-| DB checks | Scoped by default to the keys a scenario captured. `@serial` scenarios run alone at the end and get full-table before/after diffs. |
-| Evidence | `report.json` is the source of truth, with terminal output written for agents. JUnit XML and a GitHub job summary are generated from it. |
-| Time control | Not in the MVP: use short durations configured through env. It remains an important problem; see [Time](#time-later). |
-| Client actors | Not in the MVP. These are SDK-heavy clients such as glanis's patient wallet. |
+- **Self-legible.** `rapide schema` and `rapide actions` expose the full configuration grammar, action parameters, and capability wire protocol directly from the binary, so an agent dropped into a repository can mold rapide without external docs.
+- **Fast and hermetic.** Single static Go binary, explicit `inherit_env` allowlists, fresh working directories, deterministic `--seed` IDs, and guaranteed process-group teardown on exit, crash, or Ctrl-C.
+- **Precise, uniform failures.** Whether an assertion fails on HTTP, a recording proxy, or a 30-line TypeScript capability, the terminal output gives the exact `file:line`, `$.path` mismatch, structured evidence, attached artifacts, logs, timeline path, and a reproducible `rerun` command.
+- **Demonstrated sensitivity.** A check that cannot fail proves nothing. Vacuity detection rejects assertion-less `Then` steps and scenarios; `rapide prove` perturbs recorded observations and runs declared `faults:` to prove every check actually catches regressions.
 
-## Concepts
+## Architecture: Stone Kernel vs. Clay
 
-- **SUT** (system under test): the process, container or compose project rapide starts and treats as a black box.
-- **World**: everything the SUT talks to. Mocks are run by rapide; infrastructure is real containers that rapide owns.
-- **System description**: `.rapide/rapide.yaml` in the SUT's repository. It says how to start the SUT and its world, and it defines the step vocabulary.
-- **Feature files**: `.rapide/features/*.feature`, plain Gherkin.
-- **Action**: a built-in operation that a step runs, such as `http.request`, `expect.sql` or `mock.stub`.
-- **Run**: a single invocation of rapide, which writes to `.rapide/out/<run-id>/`.
+| Layer | Where | What it owns |
+|---|---|---|
+| **Declarative clay** | `.rapide/rapide.yaml`, `steps/*.yaml`, `features/*.feature` | Gherkin scenarios, Cucumber Expressions step vocabulary, CEL templates, custom parameter types, declared faults |
+| **Programmable clay** | `.rapide/` executables (any language) | Project-local **capabilities** speaking NDJSON JSON-RPC 2.0 over stdio (actors, stateful mocks, decoders, build/CI/CLI observers, DB/bus adapters) |
+| **Stone kernel** | `rapide` Go binary | Managed participant supervision, thin HTTP recording proxies, upfront manifest & config validation (`rapide check`), universal `expect`/`within`/`for`/`save` engine, CEL + `internal/match`, vacuity gate, unified `timeline.jsonl` + artifacts + evidence gaps + surface coverage, SHA-256 provenance, `rapide prove` |
 
-## Layout in a SUT repository
+### Core protocol-agnostic kernel
+
+`internal/actions` and `internal/report` contain zero protocol assumptions:
+
+- Every observing action (bundled or project capability) implements the same `Observe(ctx, sc, params) (*Result, error)` contract and returns an observation envelope (`observation`, `events`, `artifacts`, `evidence`, `gaps`, `coverage`).
+- The kernel runs the universal execution loop for every observing action:
+  - **`expect:`** evaluates CEL + JSON subset/matcher comparison via `internal/match`.
+  - **`within:`** retries with exponential backoff until `expect:` matches or the deadline expires (with a final attempt at the deadline).
+  - **`for:`** holds a quiet window — once matched, keeps re-observing to ensure the expectation stays true for the entire duration (replacing flaky `sleep` calls).
+  - **`save:`** assigns scenario variables with `{{ observation }}` in scope.
+- Bundled `http.request` and `expect.response` sit on top of this exact contract with no privileged hooks on `actions.Scenario` or `report.StepError`.
+
+## Layout in a repository
 
 ```text
 .rapide/
-  rapide.yaml          # SUT, world, step vocabulary
-  steps/*.yaml         # optional: vocabulary split by domain
-  features/*.feature   # scenarios
-  fixtures/            # SQL seeds, JSON bodies, schemas
-  out/                 # run output (gitignored)
+  rapide.yaml             # participants, proxies, capabilities, faults, vars, types, steps
+  steps/*.yaml            # optional: step vocabulary split by domain
+  features/*.feature      # plain Gherkin scenarios
+  capabilities/           # optional: project-local stdio JSON-RPC executables
+  out/                    # run output (gitignored automatically)
+    latest -> <run-id>
+    <run-id>/
+      report.json         # source of truth: summary, provenance, coverage, gaps, scenarios
+      junit.xml
+      <participant>.log   # captured output of each managed participant (e.g. sut.log)
+      cap-<name>.log      # captured stderr of each capability
+      scenarios/<nn>-<slug>/
+        timeline.jsonl    # unified time-ordered events across steps, actions, participants, proxies
+        artifacts/        # raw binary/text artifacts attached by capabilities
 ```
 
-## Run lifecycle
+## Managed participants & recording proxies
 
-1. **Load.** Parse `rapide.yaml` and the feature files. Compile the step patterns. Fail fast on any step with no definition, or with more than one, and print the closest matches.
-2. **Boot the world.** Start the infrastructure containers in parallel and the mock servers in-process. Wait until each is ready.
-3. **Start the SUT.** Use a fresh working directory, inject env (ports, URLs, connection strings), capture stdout and stderr, then wait for the readiness probe. The SUT inherits rapide's environment unless `inherit_env` lists the variables it may take (`[PATH, HOME, "LC_*"]`). A service that reads its configuration from the environment should list them, so a `DATABASE_URL` or TLS setting left in a shell never reaches the run. Templates can still pass any other variable explicitly with `{{ env.NAME }}`.
-4. **Run scenarios.** Before each one, reset the mocks and allocate scenario variables such as `uid`. Steps run in order and each one records a timeline entry. Unmatched outbound calls fail the scenario.
-5. **Run `@serial` scenarios** one at a time, with full-table diffs.
-6. **Write the report** (`report.json`, `junit.xml`, `summary.md`, timelines, SUT log), then tear everything down, including after a crash or Ctrl-C.
+A suite may declare **zero, one, or many** managed long-lived processes under `participants:` (with `sut:` as shorthand for a participant named `sut` with `role: sut`). Zero participants is valid for CLI, build, lint, typecheck, test, or conformance suites.
 
-### Shared state
+Startup order is deterministic and teardown runs in reverse order (whole process groups, plus `workdir: fresh` cleanup):
 
-The SUT starts once per run, so scenarios share its state. Many services seed data at startup (glanis seeds organisations and staff) and keep their DB connections open, which makes dropping or restoring the database between scenarios impractical. The MVP therefore resets nothing in the DB. Scenarios create their own data with unique values (`{{ uid }}`), and checks are scoped to that data. A later `reset: truncate` with a `keep:` list of tables can serve services that tolerate it.
+1. **Service participants** (`role: service`) — e.g. stateful OIDC mocks, webhook sinks, local databases.
+2. **Recording proxies** (`proxies:`) — thin kernel-owned HTTP reverse proxies that forward to a target (such as `{{ participants.webhook_sink.url }}`), redact credentials, capture `traceparent`, stream `proxy_http` events onto `timeline.jsonl`, and expose `proxy.calls` for `expect:` / `within:` / `for:` assertions (with optional `trace: true` scenario attribution).
+3. **SUT participants** (`role: sut`) — can reference both `{{ participants.<name>.url }}` and `{{ proxies.<name>.url }}` in their `env:`. If a `sut` participant exits unexpectedly, remaining scenarios are skipped.
 
-### Waiting for effects
+Readiness probes support `path` (HTTP), `tcp` (`true` or `host:port`), `command` (polled until exit 0), or `none: true`.
 
-There is no `sleep` action. Checks that observe something asynchronous retry until they pass or a deadline runs out:
+## Stdio JSON-RPC capability protocol (`protocol_version: 1`)
 
-- `http.request` with `expect:` and `within: 3s` repeats the request until the response matches. It tries again right at the deadline before failing.
-- `expect.response` and `expect.value` check a response or value that is already there, so they never wait.
-- Later checks of the world (`expect.call`, `expect.sql`, `expect.kafka`) will retry by default (5s, set with `within:`). A negative check such as `expect.no_call` will pass only after a quiet window (default 500ms) with no matching call.
+Capabilities are declared under `capabilities:` in `rapide.yaml` and speak newline-delimited JSON-RPC 2.0 on stdin/stdout (writing logs to stderr):
 
-## System description
+1. **`manifest`** — queried during `rapide check`, `rapide actions`, and `rapide run`. Returns `protocol_version: 1`, `name`, `description`, `lifecycle` (`"oneshot"`, `"scenario"`, or `"run"`), and `actions` with typed parameter schemas and return shapes. Action names must start with `<capability_name>.`.
+2. **`invoke`** — receives `{ action, params, context }` (where `context` carries `run_id`, `seed`, `uid`, `trace_id`, `traceparent`, `scenario`, `project_root`, `run_dir`, `scenario_dir`, `sut`, `participants`, `proxies`).
+   - **Hard-line envelope enforcement:** the result object may contain ONLY `observation`, `events`, `artifacts`, `evidence`, `gaps`, and `coverage`. Returning verdict keys (`passed`, `pass`, `ok`, `failed`, `verdict`, `success`) or any unknown top-level key fails immediately with a protocol error.
+3. **`reset`** — sent before each scenario to `lifecycle: "run"` capabilities (`-32601` method not found is ignored).
+4. **`shutdown`** — best-effort graceful shutdown before closing stdin and signalling the process group.
 
-The sketch below targets glanis's provider node. The `sut` part is what rapide reads today. `world`, `expect.sql` and `propagates` arrive with the Postgres and Kafka milestones, so their shape may still change.
+Because manifests are static, `rapide check` validates every capability action name, required parameter, unknown parameter, and modifier duration (`within:`, `for:`) before anything executes.
 
-```yaml
-version: 0
+## Trust primitives: Vacuity, Provenance, and `rapide prove`
 
-sut:
-  command: [node_modules/.bin/tsx, "{{ project.root }}/services/core/src/main.ts"]
-  workdir: fresh                        # empty temp cwd: glanis writes .data/dev-org-keys there
-  inherit_env: [PATH, HOME]             # nothing else from the caller's shell reaches the SUT
-  env:
-    GLANIS_DEV: "1"
-    PORT: "{{ sut.port }}"
-    DATABASE_URL: "{{ world.db.url }}"
-    GLANIS_EXPIRY_SWEEP_MS: "200"       # short durations until time control exists
-  ready:
-    path: /v1/health                    # polled until it answers status (default 200)
-    timeout: 60s
-  propagates: []                        # add [traceparent] to enable parallel scenarios
+Because AI agents can edit `.rapide/` alongside the system under test, the kernel enforces three trust layers:
 
-world:
-  db:
-    kind: postgres
-    image: postgres:19
-
-vars:
-  tokens: { receptionist: dev-desk, nurse: dev-moreau, physician: dev-brandt }
-
-types:                                  # Cucumber Expressions custom parameter types
-  role: receptionist|nurse|physician
-  date: \d{4}-\d{2}-\d{2}
-
-steps:
-  - when: 'the receptionist registers {string} born {date}'
-    params: [name, birthDate]           # names the placeholders, in order
-    do:
-      - http.request:
-          method: POST
-          path: /v1/patients
-          bearer: "{{ vars.tokens.receptionist }}"
-          json: { displayName: "{{ name + ' ' + uid }}", birthDate: "{{ birthDate }}" }
-          expect: { status: 200 }
-          save: { "patients[name]": "{{ response.body.subject }}" }
-
-  - then: '{string} is stored with birth date {date}'
-    params: [name, birthDate]
-    do:
-      - expect.sql:
-          db: db
-          query: SELECT birth_date::text FROM patients WHERE subject = :subject
-          params: { subject: "{{ patients[name] }}" }
-          rows: [{ birth_date: "{{ birthDate }}" }]
-
-  - when: 'the {role} opens the chart of {string}'
-    params: [role, name]
-    do:
-      - http.request:
-          method: GET
-          path: "/v1/patients/{{ patients[name] }}/chart"
-          bearer: "{{ vars.tokens[role] }}"
-          expect: { status: 200 }
-```
-
-```gherkin
-Feature: Front desk registration
-
-  Scenario: A registered patient is persisted
-    When the receptionist registers "Maya Day" born 1990-07-05
-    Then "Maya Day" is stored with birth date 1990-07-05
-```
-
-### Step patterns
-
-Patterns are standard Cucumber Expressions: `{string}` (quoted text), `{int}`, `{float}`, `{word}` and `{}`, plus custom parameter types declared as regexes under `types:`. Cucumber Expressions have no named placeholders, so `params:` names them in order, and each name becomes a variable for the step's expressions. As in Cucumber, matching ignores the keyword: `given`, `when`, `then` and `step` are interchangeable and only help readers. A project's definitions take precedence over rapide's built-in steps. Two project definitions matching the same sentence is an error.
-
-A Gherkin doc string is available as the `docstring` variable. When its media type is `json`, or its text reads as a JSON object or list, it is parsed, and the `{{ }}` inside its strings are evaluated, so a doc string can hold matchers. Any other doc string is a text template. A data table is available as `table`: a list of maps keyed by the first row.
-
-### Expressions
-
-Everything inside `{{ }}` is a [CEL](https://cel.dev) expression. CEL is simple, has no side effects, is fast to evaluate and is widely used (Kubernetes, Envoy, Google Cloud IAM), so agents already know it. One language covers three jobs:
-
-- **Templating**: `"{{ vars.tokens[role] }}"`, `"/v1/patients/{{ patients[name] }}/chart"`.
-- **Extracting values**: `save: { "patients[name]": "{{ response.body.subject }}" }`. A save target is a variable name, optionally followed by `.field` or `[expression]`.
-- **Matching**: see [Matching](#matching).
-
-A string that is exactly one `{{ }}` keeps the value's type (number, list, map). A string that mixes text and expressions is interpolated as text.
-
-Variables in scope:
-
-- step parameters, by the names given in `params:`;
-- values saved earlier in the scenario;
-- `vars` from the system description;
-- `response` (the last HTTP response: `status`, `headers`, `body`, `text`);
-- `sut` (`url`, `port`, `host`), `project` (`root`), `run` (`id`, `dir`), `env` (environment variables), and later `world`;
-- `scenario` (`name`, `feature`, `tags`);
-- `request_headers`, a map the built-in steps send with every request;
-- `uid` and `now` (a CEL timestamp). `uid` is 8 characters derived from the run's seed and the scenario's file and line, so `--seed` reproduces it.
-
-Besides the CEL standard library and its string, encoder, math and list extensions, rapide adds the matchers below and `uuid4()`, which generates a random UUID (for idempotency keys).
-
-### Built-in actions
-
-| Action | Status | What it does |
-|---|---|---|
-| `http.request` | built | Calls the SUT (`path`) or any URL (`url`) with `method`, `query`, `headers`, `bearer`, and a `json` or raw `body`. It can check the response inline (`expect:`), repeat until it matches (`within:`), and `save:` values from it. |
-| `expect.response` | built | Checks the last response: `status`, `headers` and `body` (a JSON subset). |
-| `expect.value` | built | Checks any value, e.g. one saved earlier: `value` against `matches`. |
-| `set` | built | Assigns scenario variables. |
-| `webhook.send` | milestone 4 | `http.request` plus signing helpers (HMAC over the body, with a timestamp header). |
-| `mock.stub` | milestone 4 | Gives a mocked dependency a response for one scenario: match on method, path, query, headers and JSON subset; respond with status, body, headers and delay. |
-| `expect.call` / `expect.no_call` | milestone 4 | Checks the calls the SUT made to a mocked dependency: matcher, `count`, `within`. |
-| `sql.exec` | milestone 3 | Seeds or changes data directly. |
-| `expect.sql` | milestone 3 | Runs a query and compares rows: exact, subset or count. |
-| `kafka.publish` | milestone 5 | Produces a message with key, headers and a JSON value. |
-| `expect.kafka` / `expect.no_kafka` | milestone 5 | Checks messages produced on a topic since the scenario started. |
-
-rapide checks every action's name and parameters when it loads the description, before anything runs, so a typo such as `stauts:` is reported with its file and line.
-
-### Matching
-
-Expected values are compared as subsets of maps: the listed keys must match, and others are ignored. Lists must have the same length and match item by item. Numbers compare by value, so `3` matches `3.0`. Values that vary use matcher functions in CEL: `{{ any() }}`, `{{ uuid() }}`, `{{ regex('^MRN-') }}`, `{{ gt(3) }}`, `{{ gte(3) }}`, `{{ lt(3) }}`, `{{ lte(3) }}`, `{{ len(2) }}`, `{{ absent() }}`. For anything else, `{{ check(_ > 0 && _ < 10) }}` takes a CEL predicate in which `_` is the actual value, e.g. `{{ check(_.exists(p, p.id == order.id)) }}` for "the list contains this order".
-
-### Generic built-in steps
-
-rapide ships a few technical sentences, so a team can write a first scenario before building its vocabulary. They are defined in YAML like any project step ([builtin.yaml](../internal/config/builtin.yaml)):
-
-- `Given the request header {string} is {string}`
-- `When I send a {word} request to {string}`, optionally followed by `with:` and a JSON doc string
-- `Then the response status is {int}`
-- `Then the response header {string} is {string}`
-- `Then the response body matches:` with a JSON doc string, matchers allowed
-
-Domain sentences defined in the project take precedence.
-
-## Mocks and dependencies
-
-```yaml
-world:
-  payments:
-    kind: http-mock
-    env: PAYMENTS_URL                   # local mode: injected as http://127.0.0.1:<port>
-    hostname: payments-api              # docker mode: network alias
-    strict: true                        # default
-    defaults:
-      - match: { method: GET, path: /health }
-        respond: { status: 200 }
-```
-
-rapide runs each mock in-process as its own HTTP listener. Every request is recorded with a timestamp, the full request, the response given, and the scenario it was attributed to.
-
-Attribution works in two modes:
-
-- **Serial:** a call belongs to the scenario that is running.
-- **Parallel:** a call belongs to the scenario whose trace ID is in its `traceparent` header. rapide stamps that ID on every trigger: HTTP requests, webhooks and Kafka headers.
-
-A call with no trace ID while scenarios run in parallel fails the run with an explanation, so the result is never silently ambiguous.
-
-## Evidence
-
-```text
-.rapide/out/
-  .gitignore                  # written by rapide: run output stays out of version control
-  latest -> <run-id>
-  <run-id>/
-    report.json               # source of truth: scenarios, steps, timings, failures
-    junit.xml
-    summary.md                # later: also appended to $GITHUB_STEP_SUMMARY
-    sut.log
-    scenarios/<nn>-<slug>/timeline.jsonl   # steps, actions, HTTP exchanges, SUT log lines, in time order
-    scenarios/<nn>-<slug>/db-diff.json     # later, @serial only
-```
-
-rapide keeps the 20 most recent runs. Credentials in recorded headers (`authorization`, `cookie`) are shortened to their first 8 characters.
-
-A failure in the terminal prints one block per failed scenario: the scenario and step with their file and line, the step definition and action with theirs, the error (`assertion` when the SUT misbehaved, `error` when the step itself could not run) with one line per mismatch, the last request and response, the SUT output printed during the scenario, and the path to its timeline. The run ends with a `rerun` command that selects the failed scenarios with the same seed.
-
-When nothing can run, the output says why instead: each undefined step with its closest definitions and a snippet to define it, each configuration problem with its file and line, or the SUT's last output lines when it failed to start.
-
-Exit codes: `0` all passed, `1` a scenario failed, `2` a configuration error or an undefined step, `3` the world or the SUT failed to start, `130` interrupted.
+1. **Vacuity gate.** Every `Then` step (including `And`/`But` continuing a `Then` clause) and every scenario must evaluate at least one expectation. Otherwise it fails with `kind: "vacuous"`. `report.json` records assertion counts at step, scenario, and summary levels.
+2. **Verifier provenance.** `report.json` records SHA-256 digests of `rapide.yaml`, `steps/*.yaml`, executed `.feature` files, capability manifest JSONs, and local capability scripts, rolled into a single `provenance.verifier_hash`. CI and reviewers can immediately see when the verifier changed alongside the SUT.
+3. **`rapide prove`.** Runs the baseline suite, then:
+   - **Observation perturbation:** mutates every recorded observation (scalar perturbations, wrong types, key deletion, list resizing, inserting keys for `absent()`) and confirms every expectation rejects perturbation. Tautologies (`matches: "{{ any() }}"`, `check(true)`, empty `{}`) are reported as `ESCAPED` with `file:line` and exit code 1. Compound expressions whose output never changed across sampled perturbations are reported as `UNPROVEN` (not counted as sensitive, without failing the exit code).
+   - **Declared faults (`faults:`):** injects each declared fault's environment overrides and confirms the suite catches it (and fails any listed `expect_fail` scenarios).
 
 ## CLI
 
 ```text
-rapide run [paths...] [--tags expr] [--seed n] [--out dir] [--config file]
-rapide check [paths...]  # load and resolve every step; no execution
-rapide steps             # list the vocabulary with its sources
-rapide actions           # list the built-in actions
+rapide run [flags] [paths...]    # run scenarios (.feature files, folders, or file:line)
+rapide check [flags] [paths...]  # validate config, capability manifests, and resolve every step
+rapide prove [flags] [paths...]  # prove observation sensitivity and declared faults
+rapide steps [flags]             # list step definitions with file:line sources
+rapide actions [flags]           # list core, bundled, and capability actions with schemas (--json)
+rapide schema [--json]           # print the self-contained authoring & capability protocol spec
+rapide version                   # print version
 ```
 
-A path is a `.feature` file or a folder, and `file:line` selects the scenario on that line (or the Examples row). `--tags` takes a Cucumber tag expression. `--seed` fixes the generated values such as `uid`. Discovery looks for `.rapide/rapide.yaml` from the current directory upwards.
+Exit codes: `0` passed, `1` scenario failed or proof escaped, `2` configuration/manifest/undefined step error, `3` participant/SUT failed to start, `130` interrupted.
 
-Later: `--parallel N`, and `--keep-world` to leave containers running between local runs to save startup time.
+## Self-verification (`fakesut`)
 
-## GitHub Action
+rapide proves every kernel primitive against `fakesut` (`make verify`):
 
-```yaml
-- uses: <org>/rapide@v1
-  with:
-    path: .rapide
-    args: --tags "not @wip"
-```
+- `fakesut/main.go` serves an HTTP orders API, a custom signed binary receipt endpoint (`GET /orders/{id}/receipt`), and an async confirmation webhook, controlled by `FAKESUT_BUGS` (`wrong-status`, `wrong-total`, `never-confirm`, `cancel-twice`, `skip-auth`, `bad-receipt`, `skip-webhook`, `crash`).
+- `fakesut/.rapide/cap/receipt` is a project-local `lifecycle: "run"` stdio capability that decodes the binary receipt, attaches raw bytes as an artifact, emits events and coverage, and catches `bad-receipt`.
+- `fakesut/.rapide/mock/webhook` is a managed `service` participant behind `proxies.webhook`, catching `skip-webhook` with `within:` + `trace: true` and verifying quiet-window silence with `for: 400ms`.
+- `e2e/` verifies passing runs, every bug switch against golden files, vacuity rejection, forbidden verdict rejection, non-HTTP capability-only suites, `rapide schema`/`rapide actions`, and `rapide prove`.
 
-The action downloads the released binary, runs it, publishes the job summary, emits a failure annotation per failed step (pointing to the `.feature` line), and uploads `.rapide/out` as an artifact.
+## Milestones
 
-## Self-verification in this repository
-
-rapide carries its own SUT, so every capability is proven without any external project:
-
-- **`fakesut/`**: a small Go service. Today it is an in-memory orders API with bearer auth and an asynchronous confirmation. With later milestones it gains Postgres, a payments API it calls, signed payment webhooks, an outbound webhook, Kafka, and `traceparent` propagation (switchable off).
-- **Bug switches**: `FAKESUT_BUGS=wrong-status,wrong-total,never-confirm,cancel-twice,skip-auth,crash`. Each one breaks a single behaviour.
-- **`fakesut/.rapide/`**: scenarios that cover every built-in action and built-in step.
-- **Go end-to-end tests** (`e2e/`): they build rapide, run it against the healthy fakesut and expect every scenario to pass. Then they run it with each bug switch and expect exactly the scenarios that observe the bug to fail, with the terminal output compared to a golden file (`e2e/testdata/*.golden`, normalised for ports, timings and run ids) and the first mismatch checked in `report.json`. Undefined steps, configuration errors and a crashing SUT have goldens too. A check that cannot fail proves nothing.
-- **`make verify`**: one command for formatting, vet, unit tests and the end-to-end tests, documented in `AGENTS.md` as the way to check a change.
-
-## Integrating glanis
-
-- glanis keeps its rapide setup in its own repository, under `.rapide/`.
-- The SUT is `services/core` in dev mode (`GLANIS_DEV=1`), run as a local command. Until milestone 3 it uses its default embedded PGlite database. From milestone 3 it runs against a Postgres container rapide owns, because PGlite can't be inspected from outside the process.
-- Each run uses a fresh working directory, because dev mode writes its database and org signing keys under `.data/` next to the cwd.
-- The first scenarios cover clinician and API journeys: registration, chart access across roles and clinics, and a walk-in visit from check-in to sign-off. They authenticate with the seeded dev bearer tokens. Audit events checked in Postgres come with milestone 3.
-- Out of scope for now: patient-wallet journeys, which need an actor that runs `@glanis/patient-core`; OIDC sign-in, which needs a stateful OIDC provider mock; and anything that depends on time.
-
-## Time (later)
-
-Time drives a lot of backend behaviour (expiry, TTLs, retention, schedules), and black-box testing can't control it without the SUT's cooperation. A generic "set clock" endpoint is not the answer. rapide should offer SUTs a safe, well-designed way to take part:
-
-- Small per-language libraries implement a clock that follows rapide's virtual time and fall back to the system clock otherwise. They enable themselves only from an explicit test-mode capability that rapide passes when it launches the SUT. A clock library must be unable to change time in production.
-- rapide owns the virtual time and drives it with steps such as `Given it is 2027-01-01T09:00Z` and `When 31 days pass`. Advancing time also has to wake up the SUT's timers and schedulers, not only shift `now()`.
-- Options to evaluate: a clock protocol over a socket or shared file, per-request time headers, and `libfaketime`-style injection for SUTs that can't change their code.
-
-Until then, scenarios configure short durations through env.
-
-## Prototype milestones
-
-1. **Skeleton** (built). Go module, `cmd/rapide`, `AGENTS.md`, `make verify`, CI workflow on Linux and macOS.
-2. **HTTP core** (built). Gherkin parsing (`cucumber/gherkin/go`), step patterns, CEL templating and matchers, `http.request`, `expect.response`, `expect.value` and `set`, local-command SUT with readiness, `report.json`, timelines, terminal output and JUnit. The fakesut is HTTP-only, with its bug-switch tests. First glanis scenarios in glanis's `.rapide/`.
-3. **Postgres.** Container lifecycle on testcontainers-go, which handles Docker host discovery and cleanup through its reaper. Podman connects through its Docker-compatible socket. Then `sql.exec`, `expect.sql`, `@serial` diffs, and the glanis DB assertions. The Postgres module's snapshot and restore is a candidate for a later DB reset option.
-4. **HTTP mocks.** Stubs, strict mode, `expect.call` and `expect.no_call`, webhooks in and out, env injection.
-5. **Kafka.** Redpanda container, `kafka.publish` and `expect.kafka`, `traceparent` stamping and attribution, parallel scenarios.
-6. **Packaging.** Docker-image and compose SUT modes, goreleaser, the GitHub Action, job summary and annotations.
-
-## Open questions
-
-- How DB diffs stay readable for wide or binary columns. For example, glanis stores audit events as byte preimages.
+- **M1–M2 (done):** Go CLI skeleton, Gherkin, Cucumber Expressions, CEL, subset matchers, HTTP, SUT process supervision, evidence & goldens.
+- **M2.5 (done — current):** Malleable core pivot. Protocol-agnostic `actions` and `report` kernel; universal `expect`/`within`/`for`/`save`; generalized `participants`; kernel recording `proxies`; NDJSON JSON-RPC 2.0 `capabilities` with hard-line observation-only enforcement; vacuity gate; SHA-256 provenance; `rapide prove`; self-legible `rapide schema` and `rapide actions`.
+- **Next (driven by real repositories like Glanis):**
+  - Validate the malleable core end-to-end on Glanis (CI-equivalent global checks, API scenarios, wallet/SDK actors, database/backup checks).
+  - Optional reusable capability packages / bundled convenience capabilities built strictly on the same public stdio/observation contract (never private kernel paths).
+  - Cooperative virtual time protocol (kernel owns virtual clock; projects/SUTs opt in safely).
+  - Packaging & CI ergonomics (goreleaser, GitHub Action, base-branch `.rapide/` provenance diffing).

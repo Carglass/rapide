@@ -155,7 +155,7 @@ func Format(v any) string {
 	case *Matcher:
 		return x.Desc
 	case string:
-		return strconv.Quote(x)
+		return strconv.Quote(Truncate(x, 300))
 	case float64:
 		if x == math.Trunc(x) && math.Abs(x) < 1e15 {
 			return strconv.FormatInt(int64(x), 10)

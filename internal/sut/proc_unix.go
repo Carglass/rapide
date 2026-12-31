@@ -7,13 +7,18 @@ import (
 	"syscall"
 )
 
-func setProcessGroup(cmd *exec.Cmd) {
+// SetProcessGroup places cmd in its own process group so its entire tree can
+// be terminated cleanly.
+func SetProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// signalGroup signals the whole process group, so that the children of a
+// SignalGroup signals the whole process group, so that the children of a
 // wrapper such as `go run` or `npm start` stop too.
-func signalGroup(cmd *exec.Cmd, kill bool) {
+func SignalGroup(cmd *exec.Cmd, kill bool) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
 	sig := syscall.SIGTERM
 	if kill {
 		sig = syscall.SIGKILL

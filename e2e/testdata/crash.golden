@@ -1,4 +1,5 @@
-rapide <version> · .rapide/rapide.yaml · 9 scenarios · seed 1
+rapide <version> · .rapide/rapide.yaml · 12 scenarios · seed 1
+webhook_sink go run ./.rapide/mock/webhook → http://127.0.0.1:<port> ready in <time>
 SUT FAILED  the SUT exited with code 1 before it was ready
   command   go run .  (in .)
   sut log   fakesut: starting

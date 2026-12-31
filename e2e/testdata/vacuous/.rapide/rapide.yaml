@@ -1,0 +1,11 @@
+version: 0
+
+steps:
+  - given: a number {int}
+    params: [n]
+    do:
+      - set: { num: "{{ n }}" }
+
+  - then: the number is silently accepted
+    do:
+      - set: { ignored: true }

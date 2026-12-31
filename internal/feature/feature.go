@@ -29,6 +29,7 @@ type Scenario struct {
 // Step is one step of a scenario.
 type Step struct {
 	Keyword   string // as written, e.g. "Given ", "And "
+	Clause    string // effective Gherkin clause: "given", "when", or "then"
 	Text      string
 	Line      int
 	DocString *DocString
@@ -194,6 +195,7 @@ func parseFile(path, uri string) ([]*Scenario, error) {
 		for _, t := range p.Tags {
 			sc.Tags = append(sc.Tags, t.Name)
 		}
+		clause := "given"
 		for _, ps := range p.Steps {
 			st := &Step{Text: ps.Text}
 			if len(ps.AstNodeIds) > 0 {
@@ -202,6 +204,15 @@ func parseFile(path, uri string) ([]*Scenario, error) {
 					st.Line = int(ast.Location.Line)
 				}
 			}
+			switch ps.Type {
+			case messages.PickleStepType_CONTEXT:
+				clause = "given"
+			case messages.PickleStepType_ACTION:
+				clause = "when"
+			case messages.PickleStepType_OUTCOME:
+				clause = "then"
+			}
+			st.Clause = clause
 			if ps.Argument != nil {
 				if ds := ps.Argument.DocString; ds != nil {
 					st.DocString = &DocString{Content: ds.Content, MediaType: ds.MediaType}
