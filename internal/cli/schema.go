@@ -28,7 +28,7 @@ func printSchema(args []string, stdout, stderr io.Writer) int {
 			"config_version":              0,
 			"capability_protocol_version": capability.ProtocolVersion,
 			"config_keys":                 []string{"version", "sut", "participants", "proxies", "capabilities", "faults", "vars", "types", "steps"},
-			"universal_modifiers":         actions.UniversalModifiers,
+			"universal_modifiers":         actions.UniversalModifiers(),
 			"builtin_actions":             reg.Specs(),
 			"matchers": []string{
 				"any()", "absent()", "uuid()", "regex(pattern)",
@@ -54,7 +54,10 @@ func printSchema(args []string, stdout, stderr io.Writer) int {
 		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(doc)
+		if err := enc.Encode(doc); err != nil {
+			fmt.Fprintln(stderr, err)
+			return runner.ExitConfig
+		}
 		return 0
 	}
 
@@ -153,7 +156,7 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
   proxy.calls      observe HTTP calls recorded by a kernel proxy
 
 ## CEL scope & matchers (inside {{ ... }})
-  Scope:    step params, saved vars, vars, env, project.root, run.{id,dir},
+  Scope:    step params, saved names, vars, env, project.root, run.{id,dir},
             sut.{url,port,host,dir}, participants.<name>.{url,port,host,dir},
             proxies.<name>.{url,port,host}, scenario.{name,feature,uri,line,tags},
             uid (seeded 8-char), now (UTC timestamp), observation, response, docstring, table

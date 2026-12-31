@@ -2,9 +2,10 @@
 // ../fakesut, with and without bug switches, and compares the terminal output
 // with golden files. Run `go test ./e2e -update` to rewrite them after an
 // intended change, and review the diff.
-package e2e
+package e2e_test
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -23,8 +25,9 @@ import (
 var update = flag.Bool("update", false, "rewrite the golden files")
 
 var (
-	rapideBin string
-	repoRoot  string
+	rapideBin  string
+	fakesutBin string
+	repoRoot   string
 )
 
 func TestMain(m *testing.M) {
@@ -47,24 +50,25 @@ func setup(m *testing.M) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	rapideBin = filepath.Join(dir, "rapide")
-	build := exec.Command("go", "build", "-o", rapideBin, "./cmd/rapide")
+	build := exec.CommandContext(context.Background(), "go", "build", "-o", rapideBin, "./cmd/rapide")
 	build.Dir = root
 	if out, err := build.CombinedOutput(); err != nil {
-		return 0, fmt.Errorf("building rapide: %v\n%s", err, out)
+		return 0, fmt.Errorf("building rapide: %w\n%s", err, out)
 	}
 	// Warm the build cache for fakesut, its project capability, and its mock participant.
+	fakesutBin = filepath.Join(dir, "fakesut")
 	fakesutDir := filepath.Join(root, "fakesut")
 	for _, pkg := range []struct{ name, target string }{
 		{"fakesut", "."},
 		{"receipt", "./.rapide/cap/receipt"},
 		{"webhook", "./.rapide/mock/webhook"},
 	} {
-		warm := exec.Command("go", "build", "-o", filepath.Join(dir, pkg.name), pkg.target)
+		warm := exec.CommandContext(context.Background(), "go", "build", "-o", filepath.Join(dir, pkg.name), pkg.target)
 		warm.Dir = fakesutDir
 		if out, err := warm.CombinedOutput(); err != nil {
-			return 0, fmt.Errorf("building %s: %v\n%s", pkg.name, err, out)
+			return 0, fmt.Errorf("building %s: %w\n%s", pkg.name, err, out)
 		}
 	}
 	return m.Run(), nil
@@ -88,7 +92,7 @@ func rapideIn(t *testing.T, dir string, env []string, cmd string, args ...string
 	default:
 		full = append([]string{cmd}, args...)
 	}
-	c := exec.Command(rapideBin, full...)
+	c := exec.CommandContext(t.Context(), rapideBin, full...)
 	c.Dir = dir
 	c.Env = append(os.Environ(), env...)
 	var outBuf, errBuf strings.Builder
@@ -96,8 +100,7 @@ func rapideIn(t *testing.T, dir string, env []string, cmd string, args ...string
 	c.Stderr = &errBuf
 	err := c.Run()
 	code := 0
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 		code = exit.ExitCode()
 	} else if err != nil {
 		t.Fatalf("running rapide: %v", err)
@@ -202,33 +205,8 @@ func TestHealthyServicePasses(t *testing.T) {
 // Each bug switch must fail exactly the scenarios that observe the bug, with
 // the explanation recorded in the golden file.
 func TestBugsAreCaught(t *testing.T) {
-	cases := []struct {
-		bug    string
-		failed []string // scenario names
-		path   string   // path of the first mismatch of the first failure
-	}{
-		{"wrong-status", []string{
-			"Matchers check the shape of a response",
-			"A cancelled order emits no confirmation webhook",
-			"A new order is pending with its total",
-			"A cancelled order cannot be cancelled again",
-			"Orders are listed per customer",
-		}, "$.status"},
-		{"wrong-total", []string{
-			"Matchers check the shape of a response",
-			"A signed binary order receipt is decoded and verified",
-			"A new order is pending with its total",
-		}, "$.body.total"},
-		{"never-confirm", []string{
-			"Order confirmation delivers a recorded outbound webhook",
-			"An order is confirmed shortly after it is placed",
-		}, "$.body.status"},
-		{"cancel-twice", []string{"A cancelled order cannot be cancelled again"}, "$.body.error"},
-		{"skip-auth", []string{"Orders need a signed-in customer"}, "$.status"},
-		{"bad-receipt", []string{"A signed binary order receipt is decoded and verified"}, "$.signature_valid"},
-		{"skip-webhook", []string{"Order confirmation delivers a recorded outbound webhook"}, "$.calls"},
-	}
-	for _, c := range cases {
+	t.Parallel()
+	for _, c := range bugCases() {
 		t.Run(c.bug, func(t *testing.T) {
 			t.Parallel()
 			r := rapide(t, []string{"FAKESUT_BUGS=" + c.bug}, "run")
@@ -260,6 +238,60 @@ func TestBugsAreCaught(t *testing.T) {
 				break
 			}
 		})
+	}
+}
+
+// A bug switch that no test turns on proves nothing. fakesut names its
+// switches when it is given an unknown one.
+func TestEveryBugSwitchIsProven(t *testing.T) {
+	t.Parallel()
+	c := exec.CommandContext(t.Context(), fakesutBin)
+	c.Env = append(os.Environ(), "FAKESUT_BUGS=?")
+	out, err := c.CombinedOutput()
+	_, list, ok := strings.Cut(string(out), "known switches: ")
+	if err == nil || !ok {
+		t.Fatalf("fakesut did not list its switches: %v\n%s", err, out)
+	}
+	cases := bugCases()
+	proven := make([]string, 0, len(cases)+1)
+	proven = append(proven, "crash") // TestSUTThatCrashesStopsTheRun
+	for _, bc := range cases {
+		proven = append(proven, bc.bug)
+	}
+	slices.Sort(proven)
+	if known := strings.Fields(list); !slices.Equal(known, proven) {
+		t.Errorf("every fakesut bug switch needs a case in bugCases with its golden file:\n known %q\nproven %q", known, proven)
+	}
+}
+
+type bugCase struct {
+	bug    string
+	failed []string // scenario names
+	path   string   // path of the first mismatch of the first failure
+}
+
+func bugCases() []bugCase {
+	return []bugCase{
+		{"wrong-status", []string{
+			"Matchers check the shape of a response",
+			"A cancelled order emits no confirmation webhook",
+			"A new order is pending with its total",
+			"A cancelled order cannot be cancelled again",
+			"Orders are listed per customer",
+		}, "$.status"},
+		{"wrong-total", []string{
+			"Matchers check the shape of a response",
+			"A signed binary order receipt is decoded and verified",
+			"A new order is pending with its total",
+		}, "$.body.total"},
+		{"never-confirm", []string{
+			"Order confirmation delivers a recorded outbound webhook",
+			"An order is confirmed shortly after it is placed",
+		}, "$.body.status"},
+		{"cancel-twice", []string{"A cancelled order cannot be cancelled again"}, "$.body.error"},
+		{"skip-auth", []string{"Orders need a signed-in customer"}, "$.status"},
+		{"bad-receipt", []string{"A signed binary order receipt is decoded and verified"}, "$.signature_valid"},
+		{"skip-webhook", []string{"Order confirmation delivers a recorded outbound webhook"}, "$.calls"},
 	}
 }
 

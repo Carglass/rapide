@@ -21,6 +21,7 @@ func newScenario(t *testing.T) *scenario {
 }
 
 func TestSaveTargets(t *testing.T) {
+	t.Parallel()
 	s := newScenario(t)
 	steps := []struct {
 		target string
@@ -44,6 +45,7 @@ func TestSaveTargets(t *testing.T) {
 }
 
 func TestSaveRejects(t *testing.T) {
+	t.Parallel()
 	s := newScenario(t)
 	for _, target := range []string{"response", "vars.x", "1abc", "orders[name", "token..x"} {
 		if err := s.Save(target, 1); err == nil {
@@ -57,6 +59,7 @@ func TestSaveRejects(t *testing.T) {
 }
 
 func TestUIDIsStablePerScenario(t *testing.T) {
+	t.Parallel()
 	a, b := uid(1, "f.feature", 10), uid(1, "f.feature", 10)
 	if a != b || len(a) != 8 || a == uid(2, "f.feature", 10) || a == uid(1, "f.feature", 11) {
 		t.Fatalf("uids %s %s", a, b)

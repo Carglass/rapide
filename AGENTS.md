@@ -4,39 +4,24 @@ rapide is a malleable black-box verifier in Go: Gherkin scenarios, a YAML system
 
 ## Verify
 
-Use [mise](mise.toml) for the pinned toolchain: Go, gopls and golangci-lint. In a fresh checkout run `mise trust && mise install`. Prefix the commands below with `mise exec --` if mise is inactive; do not use globally installed versions.
+`make verify` is the one command that proves a change. It runs every check with the versions pinned in [mise.toml](mise.toml); `make fix` applies the automatic fixes. Run `mise trust && mise install` once per checkout.
 
-`make verify` checks formatting, runs `go vet`, the unit tests and the end-to-end tests. Run it before you call a change done.
+The end-to-end tests in [e2e/](e2e/e2e_test.go) run rapide against [fakesut](fakesut/main.go) and compare the terminal output with golden files. After changing the output on purpose, run `make golden` and read the diff: it is exactly what users and agents will see.
 
-The end-to-end tests in [e2e/](e2e/e2e_test.go) build rapide and run it against [fakesut](fakesut/main.go), a small service in this repository, with and without bug switches — plus tests for project capabilities, recording proxies, vacuity rejection, forbidden verdict keys, non-HTTP suites, and `rapide prove`. They compare rapide's terminal output with golden files in `e2e/testdata/`. When you change the output on purpose, run `make golden` and read the diff of the golden files: it is exactly what users and agents will see.
+For code navigation use gopls, from an editor or the shell: `mise exec -- gopls references file.go:line:column`, and likewise `definition`, `implementation` and `rename -w`. `go doc ./internal/<package>` says what a package is for.
 
-To try rapide by hand: `make fakesut`, or `make fakesut BUGS=wrong-total`.
+## When a check fails
 
-## Layout
+Fix the cause. The checks are the rules of this repository, and [.golangci.yml](.golangci.yml) explains each one that is turned off.
 
-| Path | What it is |
-| ---- | ---------- |
-| `cmd/rapide` | the binary |
-| `internal/cli` | commands (`run`, `check`, `prove`, `steps`, `actions`, `schema`), flags |
-| `internal/config` | loading `rapide.yaml` (`participants`, `sut`, `proxies`, `capabilities`, `faults`, `steps`) and `steps/*.yaml`, positions for errors, built-in steps (`builtin.yaml`) |
-| `internal/feature` | Gherkin files to scenarios, effective step clauses (`given`/`when`/`then`), `file:line` selection |
-| `internal/steps` | Cucumber Expressions matching, undefined and ambiguous steps, snippets |
-| `internal/expr` | `{{ }}` templates in CEL, matcher functions |
-| `internal/match` | subset matching and mismatch paths |
-| `internal/actions` | protocol-agnostic action registry and universal `expect`/`within`/`for`/`save` loop (`actions.go`); zero-privilege bundled HTTP observer (`http.go`) |
-| `internal/capability` | language-neutral NDJSON JSON-RPC 2.0 stdio capability runtime, static manifest validation, hard-line observation-only enforcement |
-| `internal/proxy` | thin kernel-owned recording HTTP proxy, redaction, `traceparent` capture, `proxy.calls` |
-| `internal/sut` | managed participant process supervision, readiness probes (`http`, `tcp`, `command`, `none`), output capture, process-group teardown |
-| `internal/runner` | end-to-end orchestration, vacuity gate, SHA-256 provenance, `rapide prove`, unified timelines and artifacts |
-| `internal/report` | protocol-agnostic `report.json`, `junit.xml`, terminal output |
-| `fakesut` | self-verification SUT with bug switches, project capability (`receipt`), managed mock participant (`webhook_sink`), and `.rapide/` suite |
-| `e2e` | end-to-end tests and golden files |
+- When a mistake can happen twice, make it impossible with a type. Failing that, add a lint rule whose message names the fix, or a test. Add a line here only when no check can catch it, and drop the line once one can.
+- The ratchet in `.golangci.yml` lists old debt with its exact size. Lower or drop an entry when you improve the code; never raise or add one.
 
-## Rules
+## Judgment
 
-- **The world is clay; the judge is stone.** Capabilities act and observe, never return verdicts (`passed`/`ok`). Keep `internal/actions/actions.go` and `internal/report` free of protocol assumptions. First-party bundled capabilities must use the exact same observation contract as project capabilities.
-- **Every capability is proven against fakesut.** A new kernel primitive or behaviour comes with a fakesut scenario and a bug switch (`FAKESUT_BUGS`) or e2e test that makes it fail, with a golden of the failure. A check that cannot fail proves nothing.
+- **The world is clay; the judge is stone.** Capabilities act and observe, never return verdicts. First-party bundled capabilities use exactly the same observation contract as project capabilities.
+- **Every kernel behaviour is proven against fakesut.** Give it a scenario and a bug switch, or an e2e test, that makes it fail, with a golden of the failure. A check that cannot fail proves nothing.
 - **Use formats agents already know.** Gherkin, Cucumber Expressions, CEL, YAML, JSON-RPC 2.0, JUnit. Keep `rapide schema` and `rapide actions` accurate and self-contained.
-- **Failures must be actionable without rerunning.** Say what was expected, what happened, where it is defined (file:line), any evidence/artifacts, and where the timeline is. Validate configuration and capability manifests before running anything, and report every problem at once.
-- **Keep the output stable.** Terminal output and `report.json` are interfaces. Change them deliberately and update the goldens and the design doc together.
+- **Failures must be actionable without rerunning.** Say what was expected, what happened, where it is defined (file:line), any evidence, and where the timeline is. Validate everything before running anything, and report every problem at once.
+- **Keep the output stable.** Terminal output and `report.json` are interfaces. Change them deliberately, together with the goldens and the design doc.
 - **No new dependency without a reason.** rapide ships as one static binary and must start fast.

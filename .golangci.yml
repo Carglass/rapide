@@ -1,0 +1,197 @@
+# Every linter is on. Turning one off needs a reason here, and new linters
+# arrive enabled when golangci-lint is upgraded in mise.toml.
+version: "2"
+
+linters:
+  default: all
+  disable:
+    # Deprecated: replaced by a newer version of the same linter.
+    - exhaustruct
+    - gomodguard
+    - wsl
+    # Layout and naming taste. gofumpt owns the layout; these cannot catch a bug.
+    - funcorder
+    - lll
+    - nlreturn
+    - noinlineerr
+    - nonamedreturns
+    - varnamelen
+    - wsl_v5
+    # Complexity has one judge: gocognit.
+    - cyclop
+    - funlen
+    - gocyclo
+    - maintidx
+    - nestif
+    # They fight the design: zero values are meaningful, error texts are written
+    # for the reader and wrapping at every hop would repeat them, and a named
+    # constant for a literal used in one place hides the value.
+    - err113
+    - exhaustruct_v5
+    - goconst
+    - mnd
+    - wrapcheck
+  settings:
+    depguard:
+      rules:
+        dependencies:
+          list-mode: strict
+          files: ["$all"]
+          allow:
+            - $gostd
+            - github.com/Carglass/rapide
+            - cel.dev/cel-go
+            - github.com/cucumber/cucumber-expressions/go/v20
+            - github.com/cucumber/gherkin/go/v43
+            - github.com/cucumber/messages/go/v35
+            - github.com/cucumber/tag-expressions/go/v11
+            - go.yaml.in/yaml/v3
+        judge-is-protocol-free:
+          list-mode: lax
+          files:
+            - "**/internal/actions/actions.go"
+            - "**/internal/match/*.go"
+            - "**/internal/report/*.go"
+          deny:
+            - pkg: net
+              desc: "The judge knows no protocol. Put protocol code in internal/actions/http.go or a project capability."
+        leaves:
+          list-mode: lax
+          files:
+            - "!$test"
+            - "**/internal/config/*.go"
+            - "**/internal/feature/*.go"
+            - "**/internal/match/*.go"
+            - "**/internal/sut/*.go"
+          deny:
+            - pkg: github.com/Carglass/rapide/internal
+              desc: "Leaf packages import no other internal package. Pass the value in from internal/runner."
+        judge-sees-only-match:
+          list-mode: lax
+          files:
+            - "!$test"
+            - "**/internal/expr/*.go"
+            - "**/internal/report/*.go"
+          allow:
+            - github.com/Carglass/rapide/internal/match
+          deny:
+            - pkg: github.com/Carglass/rapide/internal
+              desc: "expr and report may import only internal/match. Convert to their types in internal/runner."
+    errcheck:
+      check-type-assertions: true
+      exclude-functions:
+        - (io.Closer).Close
+        - (*os.File).Close
+        - (net.Conn).Close
+        - (net.Listener).Close
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+    exhaustive:
+      default-signifies-exhaustive: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^fmt\.Print.*$
+          msg: "Write to the io.Writer the command received, so that tests see the output."
+        - pattern: ^(os\.Exit|log\.Fatal.*|log\.Panic.*|panic)$
+          msg: "Return an error. Exiting skips the teardown of participants; only main may exit."
+    gocognit:
+      min-complexity: 30
+    gosec:
+      excludes:
+        - G204 # rapide exists to run the commands a project declares.
+        - G304 # and to read the files it names.
+        - G104 # errcheck owns unhandled errors.
+        - G301 # Evidence is read by other users: CI uploads, reviewers,
+        - G302 # containers. Its files stay readable.
+        - G306
+    govet:
+      enable-all: true
+      disable: [fieldalignment, shadow]
+    ireturn:
+      allow: [anon, error, empty, stdlib, generic, "cel\\.dev/.*"]
+    interfacebloat:
+      max: 13
+    nilnil:
+      # A nil any is JSON null, a legitimate value.
+      checked-types: [chan, func, map, ptr, uintptr, unsafeptr]
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    staticcheck:
+      checks: [all]
+    tagliatelle:
+      case:
+        rules:
+          json: snake
+          yaml: snake
+  exclusions:
+    generated: strict
+    warn-unused: true # make lint fails on an exclusion that matches nothing.
+    rules:
+      - path: ^(cmd|e2e|fakesut)/
+        linters: [forbidigo]
+        text: os\.Exit|log\.Fatal
+      # Flags, paths and goldens shared by a test binary.
+      - path: _test\.go$
+        linters: [gochecknoglobals]
+      # The tokens in tests are made up.
+      - path: _test\.go$
+        linters: [gosec]
+        text: G101
+      # Teardown signals the whole process group; CommandContext would kill
+      # only its leader.
+      - path: ^internal/(sut/sut|capability/capability)\.go$
+        linters: [noctx]
+        text: exec\.Command must
+      # Ratchet: old debt with its exact size. Growing a function fails, and so
+      # does improving it without lowering its entry. Never raise or add one.
+      - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 60 of func `\(\*Registry\)\.ValidateAction`' }
+      - { path: ^internal/actions/actions\.go$, linters: [gocognit], text: 'complexity 173 of func `runObserve`' }
+      - { path: ^internal/actions/actions_test\.go$, linters: [testpackage] }
+      - { path: ^internal/actions/http\.go$, linters: [gocognit], text: 'complexity 61 of func `buildHTTPRequest`' }
+      - { path: ^internal/actions/http\.go$, linters: [gocognit], text: 'complexity 66 of func `makeHTTPSanitizer`' }
+      - { path: ^internal/capability/capability\.go$, linters: [gocognit], text: 'complexity 43 of func `\(\*Loaded\)\.invoke`' }
+      - { path: ^internal/capability/capability\.go$, linters: [gocognit], text: 'complexity 115 of func `decodeInvokeResult`' }
+      - { path: ^internal/capability/capability\.go$, linters: [gocognit], text: 'complexity 43 of func `resolveLaunch`' }
+      - { path: ^internal/capability/capability\.go$, linters: [gocognit], text: 'complexity 47 of func `hashCapabilitySource`' }
+      - { path: ^internal/capability/capability\.go$, linters: [gocognit], text: 'complexity 39 of func `startRPC`' }
+      - { path: ^internal/capability/capability_test\.go$, linters: [testpackage] }
+      - { path: ^internal/cli/cli\.go$, linters: [gocognit], text: 'complexity 50 of func `listActions`' }
+      - { path: ^internal/config/config\.go$, linters: [gocognit], text: 'complexity 32 of func `\(\*loader\)\.file`' }
+      - { path: ^internal/config/config\.go$, linters: [gocognit], text: 'complexity 31 of func `\(\*loader\)\.capabilities`' }
+      - { path: ^internal/expr/expr\.go$, linters: [gocognit], text: 'complexity 41 of func `matcherFunctions`' }
+      - { path: ^internal/feature/feature\.go$, linters: [gocognit], text: 'complexity 34 of func `Load`' }
+      - { path: ^internal/feature/feature\.go$, linters: [gocognit], text: 'complexity 62 of func `parseFile`' }
+      - { path: ^internal/proxy/proxy\.go$, linters: [gocognit], text: 'complexity 52 of func `RegisterAction`' }
+      - { path: ^internal/report/terminal\.go$, linters: [gocognit], text: 'complexity 38 of func `\(\*Printer\)\.RunError`' }
+      - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 103 of func `Prove`' }
+      - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 71 of func `checkNodeSensitivity`' }
+      - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 104 of func `checkValueCoupledToSource`' }
+      - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 38 of func `visitObservationMutations`' }
+      - { path: ^internal/runner/prove_test\.go$, linters: [testpackage] }
+      - { path: ^internal/runner/prove_test\.go$, linters: [gocognit], text: 'complexity 41 of func `TestProveSelfReferentialCaptureAcrossAliasesAndExpectValue`' }
+      - { path: ^internal/runner/runner\.go$, linters: [gocognit], text: 'complexity 43 of func `runWithReport`' }
+      - { path: ^internal/runner/runner\.go$, linters: [gocognit], text: 'complexity 57 of func `\(\*run\)\.startParticipant`' }
+      - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 41 of func `\(\*run\)\.execute`' }
+      - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 34 of func `\(\*scenario\)\.RecordAssertion`' }
+      - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 100 of func `\(\*scenario\)\.buildExpectValueCheck`' }
+      - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 32 of func `exprMentionsRootIdent`' }
+      - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 33 of func `canonicalExpr`' }
+      - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 228 of func `extractCandidates`' }
+      - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 40 of func `lookupScopePathExpr`' }
+      - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 42 of func `splitTarget`' }
+      - { path: ^internal/runner/scenario_test\.go$, linters: [testpackage] }
+      - { path: ^internal/sut/sut\.go$, linters: [gocognit], text: 'complexity 41 of func `\(\*Process\)\.WaitReadyCommand`' }
+
+formatters:
+  enable: [gci, gofumpt]
+  settings:
+    gci:
+      sections: [standard, default, localmodule]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  uniq-by-line: false # One finding must not hide another.

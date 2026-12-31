@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # New vulnerabilities appear without a commit.
 
 permissions:
   contents: read
@@ -17,6 +19,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      # Go comes from mise.toml, so CI runs exactly the version developers do.
+      # Every tool comes from mise.toml, so CI runs exactly the versions developers do.
       - uses: jdx/mise-action@v5
       - run: make verify
+
+  vuln:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - run: make vuln

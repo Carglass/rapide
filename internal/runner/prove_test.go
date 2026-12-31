@@ -9,6 +9,7 @@ import (
 )
 
 func TestCheckAssertionSensitivityWithRealCELMatchers(t *testing.T) {
+	t.Parallel()
 	eng, err := expr.New()
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +75,7 @@ func TestCheckAssertionSensitivityWithRealCELMatchers(t *testing.T) {
 }
 
 func TestProveSelfReferentialCaptureAcrossAliasesAndExpectValue(t *testing.T) {
+	t.Parallel()
 	eng, err := expr.New()
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +272,7 @@ func TestProveSelfReferentialCaptureAcrossAliasesAndExpectValue(t *testing.T) {
 	}
 	for _, tc := range tautologies {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if reason, unproven := captureAndCheck(t, tc.rec, tc.extraVars, tc.docRaw); reason == "" || unproven {
 				t.Errorf("tautology %q was not caught as escaped (reason=%q unproven=%v)", tc.name, reason, unproven)
 			}
@@ -417,6 +420,7 @@ func TestProveSelfReferentialCaptureAcrossAliasesAndExpectValue(t *testing.T) {
 	}
 	for _, tc := range validChecks {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			if reason, unproven := captureAndCheck(t, tc.rec, tc.extraVars, tc.docRaw); reason != "" || unproven {
 				t.Errorf("valid assertion %q was not proven sensitive (reason=%q unproven=%v)", tc.name, reason, unproven)
 			}
@@ -436,6 +440,7 @@ func TestProveSelfReferentialCaptureAcrossAliasesAndExpectValue(t *testing.T) {
 	// step makes a NEW request (observation #2) and asserts its body matches the
 	// docstring. Must stay sensitive (not misclassified as self-referential).
 	t.Run("valid/read-after-write docstring referencing previous response", func(t *testing.T) {
+		t.Parallel()
 		var got CapturedAssertion
 		r := &run{
 			engine:      eng,

@@ -1,4 +1,4 @@
-package proxy
+package proxy_test
 
 import (
 	"io"
@@ -8,10 +8,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Carglass/rapide/internal/proxy"
 )
 
 func TestProxyRecordsRedactsAndResets(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Set-Cookie", "sid=super-secret-session-cookie-value; HttpOnly")
 		w.WriteHeader(http.StatusAccepted)
@@ -19,16 +22,19 @@ func TestProxyRecordsRedactsAndResets(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	p, err := Start("test", upstream.URL, 0)
+	p, err := proxy.Start(t.Context(), "test", upstream.URL, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Close()
 
-	seenCh := make(chan Call, 4)
-	p.OnCall(func(c Call) { seenCh <- c })
+	seenCh := make(chan proxy.Call, 4)
+	p.OnCall(func(c proxy.Call) { seenCh <- c })
 
-	req, _ := http.NewRequest(http.MethodPost, p.URL+"/events", strings.NewReader(`{"event":"paid"}`))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, p.URL+"/events", strings.NewReader(`{"event":"paid"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Authorization", "Bearer super-secret-long-token-value")
 	req.Header.Set("Traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")
 	resp, err := http.DefaultClient.Do(req)
@@ -70,6 +76,7 @@ func TestProxyRecordsRedactsAndResets(t *testing.T) {
 }
 
 func TestProxyRecordsInFlightCallsImmediately(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -82,7 +89,7 @@ func TestProxyRecordsInFlightCallsImmediately(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	p, err := Start("slow", upstream.URL, 0)
+	p, err := proxy.Start(t.Context(), "slow", upstream.URL, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +101,11 @@ func TestProxyRecordsInFlightCallsImmediately(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		resp, err := http.Get(p.URL + "/slow")
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, p.URL+"/slow", http.NoBody)
+		if err != nil {
+			return
+		}
+		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
 			resp.Body.Close()
 		}
@@ -115,5 +126,40 @@ func TestProxyRecordsInFlightCallsImmediately(t *testing.T) {
 	<-done
 	if got := p.Calls(); len(got) != 0 {
 		t.Fatalf("late completion leaked into new generation: %+v", got)
+	}
+}
+
+func TestProxyForwardsTheRequestUnchanged(t *testing.T) {
+	t.Parallel()
+	got := make(chan *http.Request, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got <- r }))
+	defer upstream.Close()
+	p, err := proxy.Start(t.Context(), "forward", upstream.URL+"/base", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, p.URL+"/hook?a=1;b=2", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Forwarded-For", "203.0.113.7")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	r := <-got
+	if r.URL.Path != "/base/hook" || r.URL.RawQuery != "a=1;b=2" {
+		t.Errorf("upstream got %s", r.URL)
+	}
+	if r.Host != strings.TrimPrefix(upstream.URL, "http://") {
+		t.Errorf("Host %q, want the upstream's", r.Host)
+	}
+	if f, proto := r.Header.Get("X-Forwarded-For"), r.Header.Get("X-Forwarded-Proto"); f != "203.0.113.7" || proto != "https" {
+		t.Errorf("forwarding headers: for %q, proto %q", f, proto)
 	}
 }

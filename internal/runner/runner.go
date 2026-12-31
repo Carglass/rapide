@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -126,8 +127,7 @@ func runWithReport(ctx context.Context, o Options) (int, *report.Report) {
 
 	var problems config.Errors
 	collect := func(err error) {
-		var errs config.Errors
-		if errors.As(err, &errs) {
+		if errs, ok := errors.AsType[config.Errors](err); ok {
 			problems = append(problems, errs...)
 		} else if err != nil {
 			problems = append(problems, &config.Error{Source: cfg.Rel(cfg.Path), Msg: err.Error()})
@@ -175,7 +175,7 @@ func runWithReport(ctx context.Context, o Options) (int, *report.Report) {
 	if o.Tags != "" {
 		tags, err := tagexpressions.Parse(o.Tags)
 		if err != nil {
-			return configError(out, rep, fmt.Errorf("--tags %q: %v", o.Tags, err), ""), rep
+			return configError(out, rep, fmt.Errorf("--tags %q: %w", o.Tags, err), ""), rep
 		}
 		var kept []*feature.Scenario
 		for _, s := range scenarios {
@@ -189,10 +189,12 @@ func runWithReport(ctx context.Context, o Options) (int, *report.Report) {
 		return configError(out, rep, errors.New("no scenarios to run: check the paths and --tags"), ""), rep
 	}
 
-	plan, unresolved := resolve(cfg, stepReg, scenarios)
+	plan, unresolved := resolve(stepReg, scenarios)
 	if len(unresolved) > 0 {
-		e := &report.RunError{Kind: "undefined", Problems: unresolved,
-			Message: fmt.Sprintf("%d step%s without a single definition", len(unresolved), plural(len(unresolved)))}
+		e := &report.RunError{
+			Kind: "undefined", Problems: unresolved,
+			Message: fmt.Sprintf("%d step%s without a single definition", len(unresolved), plural(len(unresolved))),
+		}
 		out.RunError(e, "")
 		return ExitConfig, rep
 	}
@@ -328,8 +330,8 @@ func currentEnvMap(overrides map[string]string) map[string]any {
 
 // resolve finds the definition of every step, and reports every step that has
 // none or several.
-func resolve(cfg *config.Config, reg *steps.Registry, scenarios []*feature.Scenario) ([]*planned, []*report.Problem) {
-	var plan []*planned
+func resolve(reg *steps.Registry, scenarios []*feature.Scenario) ([]*planned, []*report.Problem) {
+	plan := make([]*planned, 0, len(scenarios))
 	var problems []*report.Problem
 	seen := map[string]bool{}
 	for _, sc := range scenarios {
@@ -345,8 +347,8 @@ func resolve(cfg *config.Config, reg *steps.Registry, scenarios []*feature.Scena
 			}
 			seen[st.Text] = true
 			pr := &report.Problem{Source: fmt.Sprintf("%s:%d", sc.URI, st.Line), Text: st.Keyword + st.Text}
-			var u *steps.Undefined
-			var a *steps.Ambiguous
+			var u *steps.UndefinedError
+			var a *steps.AmbiguousError
 			switch {
 			case errors.As(err, &u):
 				pr.Message = "undefined"
@@ -371,8 +373,7 @@ func resolve(cfg *config.Config, reg *steps.Registry, scenarios []*feature.Scena
 
 func configError(out *report.Printer, rep *report.Report, err error, runDir string) int {
 	e := &report.RunError{Kind: "config", Message: err.Error()}
-	var errs config.Errors
-	if errors.As(err, &errs) {
+	if errs, ok := errors.AsType[config.Errors](err); ok {
 		for _, ce := range errs {
 			e.Problems = append(e.Problems, &report.Problem{Source: ce.Source, Message: ce.Msg})
 		}
@@ -480,7 +481,7 @@ type runningParticipant struct {
 func (r *run) startParticipant(ctx context.Context, spec *config.Participant) (*runningParticipant, error) {
 	port := spec.Port
 	if spec.NeedPort && port == 0 {
-		p, err := sut.FreePort()
+		p, err := sut.FreePort(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -511,7 +512,8 @@ func (r *run) startParticipant(ctx context.Context, spec *config.Participant) (*
 
 	info := map[string]any{"url": urlStr, "port": int64(port), "host": "127.0.0.1", "dir": dir}
 	r.participantsScope[spec.Name] = info
-	if spec.Name == "sut" || (spec.Role == "sut" && len(r.base["sut"].(map[string]any)) == 0) {
+	current, _ := r.base["sut"].(map[string]any)
+	if spec.Name == "sut" || (spec.Role == "sut" && len(current) == 0) {
 		r.base["sut"] = info
 	}
 
@@ -642,7 +644,7 @@ func cleanupDir(dir string) {
 	}
 }
 
-func (r *run) startProxies() error {
+func (r *run) startProxies(ctx context.Context) error {
 	for _, p := range r.cfg.Proxies {
 		v, err := r.engine.EvalString(p.Target, r.base)
 		if err != nil {
@@ -652,7 +654,7 @@ func (r *run) startProxies() error {
 		if err != nil {
 			return fmt.Errorf("proxies.%s.target: %w", p.Name, err)
 		}
-		inst, err := proxy.Start(p.Name, target, p.Port)
+		inst, err := proxy.Start(ctx, p.Name, target, p.Port)
 		if err != nil {
 			return err
 		}
@@ -669,15 +671,14 @@ func (r *run) startProxies() error {
 
 func (r *run) stopAll() {
 	r.caps.Close()
-	for i := len(r.participants) - 1; i >= 0; i-- {
-		rp := r.participants[i]
+	for _, rp := range slices.Backward(r.participants) {
 		if rp.proc != nil {
 			rp.proc.Stop(5 * time.Second)
 		}
 		cleanupDir(rp.freshDir)
 	}
-	for i := len(r.proxyOrder) - 1; i >= 0; i-- {
-		r.proxyOrder[i].Close()
+	for _, v := range slices.Backward(r.proxyOrder) {
+		v.Close()
 	}
 }
 

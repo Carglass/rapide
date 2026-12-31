@@ -8,6 +8,7 @@ import (
 )
 
 func TestDecodeInvokeResultHardLine(t *testing.T) {
+	t.Parallel()
 	for _, key := range []string{"passed", "pass", "ok", "failed", "verdict", "success"} {
 		raw := json.RawMessage(`{"` + key + `":true,"observation":{"a":1}}`)
 		_, err := decodeInvokeResult("demo", raw)
@@ -33,6 +34,7 @@ func TestDecodeInvokeResultHardLine(t *testing.T) {
 }
 
 func TestDecodeInvokeResultFullEnvelope(t *testing.T) {
+	t.Parallel()
 	raw := json.RawMessage(`{
 		"observation": {"count": 3, "valid": true},
 		"events": [{"kind": "demo.did", "data": {"x": 1}}],
@@ -48,7 +50,10 @@ func TestDecodeInvokeResultFullEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	obs := res.Observation.(map[string]any)
+	obs, ok := res.Observation.(map[string]any)
+	if !ok {
+		t.Fatalf("observation is %T", res.Observation)
+	}
 	if obs["count"] != int64(3) {
 		t.Errorf("expected int64(3), got %#v", obs["count"])
 	}

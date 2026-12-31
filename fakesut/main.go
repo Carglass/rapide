@@ -11,31 +11,45 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-// bugs lists every switch and what it breaks.
-var bugs = map[string]string{
-	"wrong-status":  "POST /orders answers 200 instead of 201",
-	"wrong-total":   "the total ignores one item",
-	"never-confirm": "orders stay pending",
-	"cancel-twice":  "cancelling a cancelled order succeeds",
-	"skip-auth":     "requests without a token are accepted",
-	"bad-receipt":   "signed order receipts carry an invalid signature",
-	"skip-webhook":  "order confirmation does not send the outbound webhook",
-	"crash":         "the process exits before listening",
+// bugs returns every switch and what it breaks.
+func bugs() map[string]string {
+	return map[string]string{
+		"wrong-status":  "POST /orders answers 200 instead of 201",
+		"wrong-total":   "the total ignores one item",
+		"never-confirm": "orders stay pending",
+		"cancel-twice":  "cancelling a cancelled order succeeds",
+		"skip-auth":     "requests without a token are accepted",
+		"bad-receipt":   "signed order receipts carry an invalid signature",
+		"skip-webhook":  "order confirmation does not send the outbound webhook",
+		"crash":         "the process exits before listening",
+	}
 }
 
-var prices = map[string]int64{"book": 1200, "pen": 150}
+func price(sku string) (cents int64, known bool) {
+	switch sku {
+	case "book":
+		return 1200, true
+	case "pen":
+		return 150, true
+	default:
+		return 0, false
+	}
+}
 
 type order struct {
 	ID       string `json:"id"`
@@ -66,12 +80,12 @@ func main() {
 		bugs:       map[string]bool{},
 		orders:     map[string]*order{},
 	}
-	for _, b := range strings.Split(os.Getenv("FAKESUT_BUGS"), ",") {
+	for b := range strings.SplitSeq(os.Getenv("FAKESUT_BUGS"), ",") {
 		if b = strings.TrimSpace(b); b == "" {
 			continue
 		}
-		if _, ok := bugs[b]; !ok {
-			log.Fatalf("unknown bug switch %q", b)
+		if _, ok := bugs()[b]; !ok {
+			log.Fatalf("unknown bug switch %q; known switches: %s", b, strings.Join(slices.Sorted(maps.Keys(bugs())), " "))
 		}
 		s.bugs[b] = true
 	}
@@ -97,7 +111,8 @@ func main() {
 
 	addr := "127.0.0.1:" + env("PORT", "8080")
 	log.Printf("listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(srv.ListenAndServe())
 }
 
 func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -120,7 +135,7 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON: " + err.Error()})
 		return
 	}
-	price, known := prices[in.SKU]
+	cents, known := price(in.SKU)
 	switch {
 	case in.Customer == "":
 		reply(w, http.StatusUnprocessableEntity, map[string]any{"error": "customer is required"})
@@ -138,13 +153,14 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.next++
-	o := &order{ID: fmt.Sprintf("ord-%d", s.next), Customer: in.Customer, SKU: in.SKU, Qty: in.Qty, Total: price * qty, Status: "pending"}
+	o := &order{ID: fmt.Sprintf("ord-%d", s.next), Customer: in.Customer, SKU: in.SKU, Qty: in.Qty, Total: cents * qty, Status: "pending"}
 	s.orders[o.ID] = o
 	created := *o
 	s.mu.Unlock()
 
 	traceparent := r.Header.Get("Traceparent")
 	if !s.bugs["never-confirm"] {
+		ctx := context.WithoutCancel(r.Context()) // The webhook outlives this request.
 		time.AfterFunc(s.confirm, func() {
 			s.mu.Lock()
 			confirmed := false
@@ -155,7 +171,7 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 			snap := *o
 			s.mu.Unlock()
 			if confirmed && s.webhookURL != "" && !s.bugs["skip-webhook"] {
-				s.sendWebhook(snap, traceparent)
+				s.sendWebhook(ctx, snap, traceparent)
 			}
 		})
 	}
@@ -166,14 +182,18 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	reply(w, status, created)
 }
 
-func (s *server) sendWebhook(o order, traceparent string) {
-	payload, _ := json.Marshal(map[string]any{
-		"event":    "order.confirmed",
-		"order_id": o.ID,
-		"customer": o.Customer,
-		"total":    o.Total,
-	})
-	req, err := http.NewRequest(http.MethodPost, s.webhookURL, bytes.NewReader(payload))
+func (s *server) sendWebhook(ctx context.Context, o order, traceparent string) {
+	payload, err := json.Marshal(struct {
+		Event    string `json:"event"`
+		OrderID  string `json:"order_id"`
+		Customer string `json:"customer"`
+		Total    int64  `json:"total"`
+	}{"order.confirmed", o.ID, o.Customer, o.Total})
+	if err != nil {
+		log.Printf("webhook: %v", err)
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.webhookURL, bytes.NewReader(payload))
 	if err != nil {
 		return
 	}
@@ -260,7 +280,9 @@ func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 func reply(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		log.Printf("reply: %v", err)
+	}
 }
 
 func env(name, def string) string {

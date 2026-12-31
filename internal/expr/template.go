@@ -1,7 +1,7 @@
 package expr
 
 import (
-	"fmt"
+	"errors"
 	"strings"
 )
 
@@ -37,7 +37,7 @@ func parseTemplate(s string) ([]segment, error) {
 		}
 		inner := strings.TrimSpace(s[start+2 : end])
 		if inner == "" {
-			return nil, fmt.Errorf("empty expression {{ }}")
+			return nil, errors.New("empty expression {{ }}")
 		}
 		segs = append(segs, segment{expr: inner, isExpr: true})
 		s = s[end+2:]
@@ -69,12 +69,12 @@ func closing(s string, i int) (int, error) {
 				if i+1 < len(s) && s[i+1] == '}' {
 					return i, nil
 				}
-				return 0, fmt.Errorf("unbalanced '}' in expression")
+				return 0, errors.New("unbalanced '}' in expression")
 			}
 			depth--
 		}
 	}
-	return 0, fmt.Errorf("missing closing }}")
+	return 0, errors.New("missing closing }}")
 }
 
 // checkCall returns the predicate inside check(...) when expr is exactly a

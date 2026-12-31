@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -44,20 +45,25 @@ const ProtocolVersion = 1
 // an observation attempt failed transiently and should be retried under within:.
 const RetryableErrorCode = -32001
 
-// Allowed top-level keys in an invoke JSON-RPC result envelope. Any other key
+// isEnvelopeKey reports whether key may appear at the top level of an invoke JSON-RPC result envelope. Any other key
 // (especially verdict-shaped keys like "passed", "pass", "ok", "failed") is
 // rejected by the kernel.
-var allowedInvokeKeys = map[string]bool{
-	"observation": true,
-	"events":      true,
-	"artifacts":   true,
-	"evidence":    true,
-	"gaps":        true,
-	"coverage":    true,
+func isEnvelopeKey(key string) bool {
+	switch key {
+	case "observation", "events", "artifacts", "evidence", "gaps", "coverage":
+		return true
+	default:
+		return false
+	}
 }
 
-var verdictKeys = map[string]bool{
-	"passed": true, "pass": true, "ok": true, "failed": true, "verdict": true, "success": true,
+func isVerdictKey(key string) bool {
+	switch key {
+	case "passed", "pass", "ok", "failed", "verdict", "success":
+		return true
+	default:
+		return false
+	}
 }
 
 // Manifest is returned by a capability's "manifest" JSON-RPC method.
@@ -139,15 +145,19 @@ func Load(ctx context.Context, cfg *config.Config, reg *actions.Registry, engine
 	return mgr, errs
 }
 
-var validParamTypes = map[string]bool{
-	"": true, "any": true, "string": true, "int": true, "number": true,
-	"bool": true, "object": true, "array": true, "duration": true,
+func isParamType(name string) bool {
+	switch name {
+	case "", "any", "string", "int", "number", "bool", "object", "array", "duration":
+		return true
+	default:
+		return false
+	}
 }
 
 func loadOne(ctx context.Context, cfg *config.Config, cc *config.Capability, engine *expr.Engine, baseScope expr.Scope) (*Loaded, error) {
 	cmdArgs, dir, env, freshDir, err := resolveLaunch(cfg.ProjectRoot, cc, engine, baseScope, nil, true)
 	if freshDir != "" {
-		defer os.RemoveAll(freshDir)
+		defer func() { _ = os.RemoveAll(freshDir) }()
 	}
 	if err != nil {
 		return nil, err
@@ -195,12 +205,12 @@ func loadOne(ctx context.Context, cfg *config.Config, cc *config.Capability, eng
 		return nil, fmt.Errorf("invalid lifecycle %q (expected oneshot, scenario, or run)", m.Lifecycle)
 	}
 	if len(m.Actions) == 0 {
-		return nil, fmt.Errorf("manifest declares no actions")
+		return nil, errors.New("manifest declares no actions")
 	}
 	prefix := cc.Name + "."
 	for _, a := range m.Actions {
 		if a.Name == "" {
-			return nil, fmt.Errorf("manifest contains an action with an empty name")
+			return nil, errors.New("manifest contains an action with an empty name")
 		}
 		if !strings.HasPrefix(a.Name, prefix) {
 			return nil, fmt.Errorf("action %q must start with %q", a.Name, prefix)
@@ -209,7 +219,7 @@ func loadOne(ctx context.Context, cfg *config.Config, cc *config.Capability, eng
 			if actions.IsUniversalModifier(pname) {
 				return nil, fmt.Errorf("action %q declares reserved modifier parameter %q (expect, within, for, save are kernel-owned)", a.Name, pname)
 			}
-			if !validParamTypes[pdecl.Type] {
+			if !isParamType(pdecl.Type) {
 				return nil, fmt.Errorf("action %q param %q has unknown type %q (expected string, int, number, bool, object, array, duration, or any)", a.Name, pname, pdecl.Type)
 			}
 		}
@@ -230,7 +240,7 @@ func loadOne(ctx context.Context, cfg *config.Config, cc *config.Capability, eng
 
 // PrepareRun binds runtime directories, participant/proxy scope, fault env,
 // and log hooks before scenarios execute, and starts lifecycle:"run" capabilities.
-func (m *Manager) PrepareRun(ctx context.Context, runDir string, baseScope expr.Scope, faultEnv map[string]string, onLog func(capName, line string)) error {
+func (m *Manager) PrepareRun(runDir string, baseScope expr.Scope, faultEnv map[string]string, onLog func(capName, line string)) error {
 	if m == nil {
 		return nil
 	}
@@ -304,8 +314,8 @@ func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
-	for i := len(m.Caps) - 1; i >= 0; i-- {
-		m.Caps[i].stopProc()
+	for _, v := range slices.Backward(m.Caps) {
+		v.stopProc()
 	}
 }
 
@@ -533,10 +543,10 @@ func decodeInvokeResult(capName string, raw json.RawMessage) (*actions.Result, e
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if verdictKeys[k] {
+		if isVerdictKey(k) {
 			return nil, fmt.Errorf("capability %q returned forbidden key %q: capabilities return observations, never verdicts", capName, k)
 		}
-		if !allowedInvokeKeys[k] {
+		if !isEnvelopeKey(k) {
 			return nil, fmt.Errorf("capability %q returned unknown result key %q (allowed: observation, events, artifacts, evidence, gaps, coverage)", capName, k)
 		}
 	}
@@ -719,7 +729,7 @@ func rejectMatchers(v any, where string) error {
 
 func resolveLaunch(projectRoot string, cc *config.Capability, engine *expr.Engine, scope expr.Scope, faultEnv map[string]string, lenientEnv bool) ([]string, string, []string, string, error) {
 	if len(cc.Command) == 0 {
-		return nil, "", nil, "", fmt.Errorf("command is empty")
+		return nil, "", nil, "", errors.New("command is empty")
 	}
 	cmdArgs := make([]string, len(cc.Command))
 	for i, c := range cc.Command {
@@ -865,32 +875,24 @@ func hashCapabilitySource(projectRoot, launchDir string, cmdArgs []string) strin
 	wrote := false
 	for _, t := range targets {
 		if !t.dir {
-			data, err := os.ReadFile(t.path)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(h, "%s:%d\n", t.rel, len(data))
-			_, _ = h.Write(data)
+			hashFile(h, t.rel, t.path)
 			wrote = true
 			continue
 		}
 		var files []string
 		_ = filepath.WalkDir(t.path, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
+			if err != nil || !d.IsDir() {
+				files = append(files, p)
 			}
-			files = append(files, p)
+			if err != nil && d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
 			return nil
 		})
 		sort.Strings(files)
 		for _, f := range files {
 			frel, _ := filepath.Rel(projectRoot, f)
-			data, err := os.ReadFile(f)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(h, "%s:%d\n", filepath.ToSlash(frel), len(data))
-			_, _ = h.Write(data)
+			hashFile(h, filepath.ToSlash(frel), f)
 			wrote = true
 		}
 	}
@@ -898,6 +900,18 @@ func hashCapabilitySource(projectRoot, launchDir string, cmdArgs []string) strin
 		return ""
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// hashFile adds a file to h. A file that cannot be read still changes the hash,
+// so provenance never silently covers less than the whole capability.
+func hashFile(h io.Writer, rel, path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintf(h, "%s:unreadable\n", rel)
+		return
+	}
+	fmt.Fprintf(h, "%s:%d\n", rel, len(data))
+	_, _ = h.Write(data)
 }
 
 // --- NDJSON JSON-RPC 2.0 subprocess transport ---
@@ -1158,13 +1172,13 @@ func (p *rpcProc) call(ctx context.Context, method string, params any) (json.Raw
 		_, hasErrorKey := rawFields["error"]
 		if hasResultKey == hasErrorKey {
 			if hasResultKey {
-				return nil, fmt.Errorf("invalid JSON-RPC response: must not include both result and error")
+				return nil, errors.New("invalid JSON-RPC response: must not include both result and error")
 			}
-			return nil, fmt.Errorf("invalid JSON-RPC response: must include either result or error")
+			return nil, errors.New("invalid JSON-RPC response: must include either result or error")
 		}
 		if hasErrorKey {
 			if resp.Error == nil {
-				return nil, fmt.Errorf("invalid JSON-RPC response: error must be an object, not null")
+				return nil, errors.New("invalid JSON-RPC response: error must be an object, not null")
 			}
 			return nil, resp.Error
 		}

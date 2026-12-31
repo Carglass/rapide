@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,9 +26,11 @@ func (s *stubScenario) Eval(raw any) (any, error)                       { return
 func (s *stubScenario) EvalWith(raw any, _ map[string]any) (any, error) { return raw, nil }
 func (s *stubScenario) Save(string, any) error                          { return nil }
 func (s *stubScenario) LastObservation() (any, []EvidenceItem)          { return s.lastObs, s.lastEv }
+
 func (s *stubScenario) ObservationByAlias(a string) (any, []EvidenceItem) {
 	return s.aliases[a], s.aliasEv[a]
 }
+
 func (s *stubScenario) SetLastObservation(obs any, ev []EvidenceItem, alias string, sanitize func([]match.Mismatch, any) []match.Mismatch) {
 	s.lastObs, s.lastEv = obs, ev
 	if sanitize != nil {
@@ -41,10 +44,11 @@ func (s *stubScenario) SetLastObservation(obs any, ev []EvidenceItem, alias stri
 		s.aliases[alias], s.aliasEv[alias] = obs, ev
 	}
 }
+
 func (s *stubScenario) SanitizeMismatches(ms []match.Mismatch, obs any) []match.Mismatch {
 	out := ms
-	for i := len(s.sanitizers) - 1; i >= 0; i-- {
-		out = s.sanitizers[i](out, obs)
+	for _, v := range slices.Backward(s.sanitizers) {
+		out = v(out, obs)
 	}
 	return out
 }
@@ -56,6 +60,7 @@ func (s *stubScenario) AddCoverage(string, string)                    {}
 func (s *stubScenario) Context() RunContext                           { return RunContext{} }
 
 func TestRunObserveWithinBoundedAttempts(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	reg := NewRegistry()
 	_ = reg.Register(&Spec{
@@ -72,7 +77,7 @@ func TestRunObserveWithinBoundedAttempts(t *testing.T) {
 		Name:   "test.poll",
 		Params: map[string]any{"within": "180ms", "expect": map[string]any{"status": "done"}},
 	})
-	var f *Failure
+	var f *ExpectationError
 	if !errors.As(err, &f) || f.Kind != "assertion" {
 		t.Fatalf("expected assertion failure, got %v", err)
 	}
@@ -82,6 +87,7 @@ func TestRunObserveWithinBoundedAttempts(t *testing.T) {
 }
 
 func TestRunObserveWithinPlusForDecoupled(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	reg := NewRegistry()
 	_ = reg.Register(&Spec{
@@ -111,6 +117,7 @@ func TestRunObserveWithinPlusForDecoupled(t *testing.T) {
 }
 
 func TestRunObserveTransportErrorDoesNotReuseStaleMismatch(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		within  string
@@ -145,6 +152,7 @@ func TestRunObserveTransportErrorDoesNotReuseStaleMismatch(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			attempt := 0
 			reg := NewRegistry()
 			_ = reg.Register(&Spec{
@@ -161,7 +169,7 @@ func TestRunObserveTransportErrorDoesNotReuseStaleMismatch(t *testing.T) {
 				params["for"] = tc.quiet
 			}
 			err := reg.Run(context.Background(), &stubScenario{}, &config.Action{Name: "test.err", Params: params})
-			var f *Failure
+			var f *ExpectationError
 			if !errors.As(err, &f) {
 				t.Fatalf("expected Failure, got %v", err)
 			}
@@ -173,6 +181,7 @@ func TestRunObserveTransportErrorDoesNotReuseStaleMismatch(t *testing.T) {
 }
 
 func TestHTTPHeaderMismatchRedactionAcrossActions(t *testing.T) {
+	t.Parallel()
 	reg := NewRegistry()
 	sc := &stubScenario{}
 	secret := "session=long-private-token-example&part=2; HttpOnly"
@@ -199,7 +208,7 @@ func TestHTTPHeaderMismatchRedactionAcrossActions(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{}`))
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	if err := reg.Run(context.Background(), sc, &config.Action{
 		Name:   "http.request",
 		Params: map[string]any{"method": "GET", "url": srv.URL, "bearer": bearerToken},
@@ -207,7 +216,10 @@ func TestHTTPHeaderMismatchRedactionAcrossActions(t *testing.T) {
 		t.Fatalf("http.request failed: %v", err)
 	}
 	obs, _ := sc.ObservationByAlias("response")
-	obsMap := obs.(map[string]any)
+	obsMap, ok := obs.(map[string]any)
+	if !ok {
+		t.Fatalf("observation is %T", obs)
+	}
 
 	cases := []struct {
 		name   string
@@ -278,7 +290,7 @@ func TestHTTPHeaderMismatchRedactionAcrossActions(t *testing.T) {
 					"value": secondCookie,
 					"matches": &match.Matcher{
 						Desc: "check(...)",
-						Fn:   func(v any, _ bool) (bool, string) { return false, "no such key: " + v.(string) },
+						Fn:   func(v any, _ bool) (bool, string) { return false, "no such key: " + match.Format(v) },
 					},
 				},
 			},
@@ -287,6 +299,7 @@ func TestHTTPHeaderMismatchRedactionAcrossActions(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			err := reg.Run(context.Background(), sc, tc.action)
 			if err == nil {
 				t.Fatal("expected mismatch failure")

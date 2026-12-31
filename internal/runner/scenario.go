@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,12 +53,14 @@ type run struct {
 	activeTL *timeline
 }
 
-// reserved names cannot be saved to: expressions always define them.
-var reserved = map[string]bool{
-	"vars": true, "sut": true, "participants": true, "proxies": true,
-	"env": true, "project": true, "run": true,
-	"uid": true, "now": true, "scenario": true,
-	"observation": true, "response": true, "docstring": true, "table": true,
+// isReserved reports whether name cannot be saved to: expressions always define them.
+func isReserved(name string) bool {
+	switch name {
+	case "vars", "sut", "participants", "proxies", "env", "project", "run", "uid", "now", "scenario", "observation", "response", "docstring", "table":
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *run) execute(ctx context.Context, plan []*planned) int {
@@ -76,7 +80,7 @@ func (r *run) execute(ctx context.Context, plan []*planned) int {
 	}
 	r.base["vars"] = vars
 
-	defer r.stopAll()
+	defer r.stopAll() //nolint:contextcheck // Teardown must run to the end even when the run's context is cancelled.
 
 	// Startup order:
 	// 1. Non-SUT participants (e.g. stateful mocks, databases, actors)
@@ -96,7 +100,7 @@ func (r *run) execute(ctx context.Context, plan []*planned) int {
 			return code
 		}
 	}
-	if err := r.startProxies(); err != nil {
+	if err := r.startProxies(ctx); err != nil {
 		e := &report.RunError{Kind: "participant", Message: err.Error()}
 		r.rep.Error = e
 		r.rep.Status = report.Errored
@@ -121,7 +125,7 @@ func (r *run) execute(ctx context.Context, plan []*planned) int {
 			tl.add("capability_log", map[string]any{"capability": name, "line": line})
 		}
 	}
-	if err := r.caps.PrepareRun(ctx, r.runDir, r.base, r.faultEnv, capLog); err != nil {
+	if err := r.caps.PrepareRun(r.runDir, r.base, r.faultEnv, capLog); err != nil {
 		e := &report.RunError{Kind: "capability", Message: err.Error()}
 		r.rep.Error = e
 		r.rep.Status = report.Errored
@@ -417,9 +421,7 @@ func (s *scenario) runStep(ctx context.Context, st *feature.Step, args map[strin
 		s.stepDocObsSeq = 0
 	}()
 	s.step = expr.Scope{"docstring": nil, "table": nil}
-	for k, v := range args {
-		s.step[k] = v
-	}
+	maps.Copy(s.step, args)
 	if st.DocString != nil {
 		v, err := s.docString(st.DocString)
 		if err != nil {
@@ -445,7 +447,7 @@ func (s *scenario) runStep(ctx context.Context, st *feature.Step, args map[strin
 	// Hard-line vacuity check: every Then step (and And/But under Then) must evaluate >= 1 expectation.
 	if st.Clause == "then" && s.stepAssertions == 0 {
 		current = nil
-		return &actions.Failure{
+		return &actions.ExpectationError{
 			Kind:    "vacuous",
 			Message: "vacuous Then step: evaluated 0 expectations (add expect:, expect.value, expect.last, or expect.response)",
 		}
@@ -458,8 +460,7 @@ func stepError(err error, a *config.Action) *report.StepError {
 	if a != nil {
 		e.Action, e.ActionSource = a.Name, a.Source
 	}
-	var f *actions.Failure
-	if errors.As(err, &f) {
+	if f, ok := errors.AsType[*actions.ExpectationError](err); ok {
 		if f.Kind != "" {
 			e.Kind = f.Kind
 		} else {
@@ -520,23 +521,15 @@ func (s *scenario) table(rows [][]string) (any, error) {
 
 func (s *scenario) scope() expr.Scope {
 	sc := expr.Scope{}
-	for k, v := range s.r.base {
-		sc[k] = v
-	}
+	maps.Copy(sc, s.r.base)
 	sc["uid"] = s.uid
 	sc["now"] = time.Now().UTC()
 	sc["scenario"] = s.info
-	for k, v := range s.vars {
-		sc[k] = v
-	}
+	maps.Copy(sc, s.vars)
 	sc["observation"] = s.lastObs
 	sc["response"] = nil
-	for k, v := range s.aliases {
-		sc[k] = v
-	}
-	for k, v := range s.step {
-		sc[k] = v
-	}
+	maps.Copy(sc, s.aliases)
+	maps.Copy(sc, s.step)
 	return sc
 }
 
@@ -546,9 +539,7 @@ func (s *scenario) Eval(raw any) (any, error) { return s.r.engine.Eval(raw, s.sc
 // EvalWith implements actions.Scenario.
 func (s *scenario) EvalWith(raw any, extra map[string]any) (any, error) {
 	sc := s.scope()
-	for k, v := range extra {
-		sc[k] = v
-	}
+	maps.Copy(sc, extra)
 	return s.r.engine.Eval(raw, sc)
 }
 
@@ -603,8 +594,8 @@ func (s *scenario) snapshotSanitizer() func([]match.Mismatch, any) []match.Misma
 	fns := append([]func([]match.Mismatch, any) []match.Mismatch(nil), s.sanitizers...)
 	return func(ms []match.Mismatch, obs any) []match.Mismatch {
 		out := ms
-		for i := len(fns) - 1; i >= 0; i-- {
-			out = fns[i](out, obs)
+		for _, fn := range slices.Backward(fns) {
+			out = fn(out, obs)
 		}
 		return out
 	}
@@ -666,9 +657,7 @@ func (s *scenario) RecordAssertion(rec actions.AssertionRecord) {
 			rebindNames := s.scopeNamesForObservation(rec.Alias, rec.RebindOnlyAlias)
 			reeval = func(mutated any) (any, error) {
 				scCopy := make(expr.Scope, len(scSnap)+len(rebindNames))
-				for k, v := range scSnap {
-					scCopy[k] = v
-				}
+				maps.Copy(scCopy, scSnap)
 				for _, name := range rebindNames {
 					scCopy[name] = mutated
 				}
@@ -816,9 +805,7 @@ func (s *scenario) buildExpectValueCheck(valRaw, expRaw, actual, expected any, s
 		reeval := func(mutated any) (any, error) {
 			patched := setAtPath(srcSnap, subpath, mutated)
 			scCopy := make(expr.Scope, len(scSnap)+len(names))
-			for k, v := range scSnap {
-				scCopy[k] = v
-			}
+			maps.Copy(scCopy, scSnap)
 			for _, name := range names {
 				scCopy[name] = patched
 			}
@@ -988,10 +975,10 @@ func isIdentName(s string) bool {
 	if s == "" {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		if i == 0 {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '_' {
 				return false
 			}
 		} else if !isIdentChar(c) {
@@ -1010,9 +997,7 @@ func setAtPath(src any, path []string, val any) any {
 		return src
 	}
 	cp := make(map[string]any, len(m))
-	for k, v := range m {
-		cp[k] = v
-	}
+	maps.Copy(cp, m)
 	cp[path[0]] = setAtPath(m[path[0]], path[1:], val)
 	return cp
 }
@@ -1199,7 +1184,7 @@ func stripOuterParens(s string) string {
 		}
 		depth := 0
 		balanced := true
-		for i := 0; i < len(s)-1; i++ {
+		for i := range len(s) - 1 {
 			switch s[i] {
 			case '(':
 				depth++
@@ -1684,7 +1669,7 @@ func (s *scenario) Save(target string, value any) error {
 	if err != nil {
 		return fmt.Errorf("save target %q: %w", target, err)
 	}
-	if reserved[root] {
+	if isReserved(root) {
 		return fmt.Errorf("save target %q: %s is set by rapide and cannot be saved to", target, root)
 	}
 	if len(rest) == 0 {
@@ -1764,22 +1749,24 @@ func splitTarget(t string) (string, []targetPart, error) {
 			for ; j < len(t); j++ {
 				c := t[j]
 				if quote != 0 {
-					if c == '\\' {
+					switch c {
+					case '\\':
 						j++
-					} else if c == quote {
+					case quote:
 						quote = 0
 					}
 					continue
 				}
-				if c == '\'' || c == '"' {
+				switch c {
+				case '\'', '"':
 					quote = c
-				} else if c == '[' {
+				case '[':
 					depth++
-				} else if c == ']' {
+				case ']':
 					depth--
-					if depth == 0 {
-						break
-					}
+				}
+				if depth == 0 {
+					break
 				}
 			}
 			if j >= len(t) {
@@ -1821,7 +1808,18 @@ func (t *timeline) add(kind string, data any) {
 	if t.enc == nil {
 		return
 	}
-	_ = t.enc.Encode(map[string]any{"t_ms": time.Since(t.start).Milliseconds(), "type": kind, "data": data})
+	ms := time.Since(t.start).Milliseconds()
+	if err := t.enc.Encode(map[string]any{"t_ms": ms, "type": kind, "data": data}); err != nil {
+		// An event that JSON cannot hold must leave a trace, not disappear.
+		lost := struct {
+			MS    int64  `json:"t_ms"`
+			Type  string `json:"type"`
+			Error string `json:"error"`
+		}{ms, kind, err.Error()}
+		if t.enc.Encode(lost) != nil {
+			t.enc = nil // The file itself cannot be written.
+		}
+	}
 }
 
 func (t *timeline) close() {
