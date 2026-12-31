@@ -3,6 +3,10 @@
 # Every tool runs at the version pinned in mise.toml, never a global one.
 RUN := mise exec --
 
+# Fail instead of downloading another Go when go.mod asks for a newer one. This
+# is not in mise.toml because gopls needs a newer Go than rapide to build.
+export GOTOOLCHAIN := local
+
 # ./... skips folders that start with a dot, such as fakesut's capabilities.
 PKGS := ./... $(sort $(dir $(addprefix ./,$(shell git ls-files -co --exclude-standard '*/.rapide/*.go'))))
 
