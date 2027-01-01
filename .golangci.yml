@@ -172,7 +172,7 @@ linters:
       - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 38 of func `visitObservationMutations`' }
       - { path: ^internal/runner/prove_test\.go$, linters: [testpackage] }
       - { path: ^internal/runner/prove_test\.go$, linters: [gocognit], text: 'complexity 41 of func `TestProveSelfReferentialCaptureAcrossAliasesAndExpectValue`' }
-      - { path: ^internal/runner/runner\.go$, linters: [gocognit], text: 'complexity 43 of func `runWithReport`' }
+      - { path: ^internal/runner/runner\.go$, linters: [gocognit], text: 'complexity 36 of func `runWithReport`' }
       - { path: ^internal/runner/runner\.go$, linters: [gocognit], text: 'complexity 55 of func `\(\*run\)\.startParticipant`' }
       - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 41 of func `\(\*run\)\.execute`' }
       - { path: ^internal/runner/scenario\.go$, linters: [gocognit], text: 'complexity 34 of func `\(\*scenario\)\.RecordAssertion`' }
