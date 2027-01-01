@@ -166,7 +166,7 @@ linters:
       - { path: ^internal/feature/feature\.go$, linters: [gocognit], text: 'complexity 62 of func `parseFile`' }
       - { path: ^internal/proxy/proxy\.go$, linters: [gocognit], text: 'complexity 52 of func `RegisterAction`' }
       - { path: ^internal/report/terminal\.go$, linters: [gocognit], text: 'complexity 38 of func `\(\*Printer\)\.RunError`' }
-      - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 103 of func `Prove`' }
+      - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 88 of func `Prove`' }
       - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 71 of func `checkNodeSensitivity`' }
       - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 104 of func `checkValueCoupledToSource`' }
       - { path: ^internal/runner/prove\.go$, linters: [gocognit], text: 'complexity 38 of func `visitObservationMutations`' }

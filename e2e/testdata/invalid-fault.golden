@@ -1,0 +1,8 @@
+PROVE  assertions: 1/1 sensitive across 1 scenario
+PROVE  fault skip-auth: CAUGHT (1 scenario failed)
+INVALID  fault crash (.rapide/rapide.yaml:10): the run broke with this fault injected, so it does not show whether the checks catch it
+         SUT FAILED  the SUT exited with code 1 before it was ready
+           command   go run ../../../fakesut  (in .)
+           sut log   fakesut: starting
+                     fakesut: crashing on purpose (bug switch: crash)
+                     exit status 1

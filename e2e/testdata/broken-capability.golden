@@ -1,0 +1,5 @@
+CONFIG ERROR
+  .rapide/rapide.yaml:5: capability "wallet": manifest call failed: reading manifest response: EOF
+stderr:
+Cannot find package wallet-sdk
+  .rapide/rapide.yaml:13: unknown action "http.get" (available: expect.last, expect.response, expect.value, http.request, proxy.calls, set)

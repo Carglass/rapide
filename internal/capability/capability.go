@@ -123,6 +123,7 @@ func Load(ctx context.Context, cfg *config.Config, reg *actions.Registry, engine
 	for _, cc := range cfg.Capabilities {
 		if len(cc.Command) == 0 {
 			// Already reported as a config error during Load.
+			reg.MarkUnavailable(cc.Name)
 			continue
 		}
 		if ctx.Err() != nil {
@@ -132,6 +133,7 @@ func Load(ctx context.Context, cfg *config.Config, reg *actions.Registry, engine
 		loaded, err := loadOne(ctx, cfg, cc, engine, baseScope)
 		if err != nil {
 			errs = append(errs, &config.Error{Source: cc.Source, Msg: fmt.Sprintf("capability %q: %v", cc.Name, err)})
+			reg.MarkUnavailable(cc.Name)
 			continue
 		}
 		for _, decl := range loaded.Manifest.Actions {

@@ -424,6 +424,30 @@ func TestProveVerifiesSensitivityAndFaults(t *testing.T) {
 	}
 }
 
+// A fault that stops the SUT says nothing about the checks, so prove must not
+// pass it, nor claim that the checks missed it, and must show what broke.
+func TestProveExplainsFaultThatBreaksTheRun(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(repoRoot, "e2e", "testdata", "invalid-fault")
+	r := rapideIn(t, dir, nil, "prove")
+	if r.code != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", r.code, r.stdout)
+	}
+	golden(t, "invalid-fault", r)
+}
+
+// One broken capability is one problem, however many steps use it. Problems
+// that are not its fault are still listed.
+func TestBrokenCapabilityIsReportedOnce(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(repoRoot, "e2e", "testdata", "broken-capability")
+	r := rapideIn(t, dir, nil, "check")
+	if r.code != 2 {
+		t.Fatalf("exit code %d, want 2:\n%s", r.code, r.stdout)
+	}
+	golden(t, "broken-capability", r)
+}
+
 func TestProveCatchesTautologicalExpectation(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
