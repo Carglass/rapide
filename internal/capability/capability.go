@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Carglass/rapide/internal/actions"
@@ -1116,6 +1117,18 @@ func (p *rpcProc) stderrSummary() string {
 	return strings.Join(lines, "\n")
 }
 
+// hungUp returns the error for a capability that closed its pipes instead of
+// answering. It is the same whether that happened before or after the request
+// was written, and it first lets stderr, which usually says why, arrive.
+func (p *rpcProc) hungUp(ctx context.Context, method string) error {
+	select {
+	case <-p.stderrDone:
+	case <-ctx.Done():
+	case <-time.After(500 * time.Millisecond): // a child process may hold stderr open
+	}
+	return fmt.Errorf("reading %s response: %w", method, io.EOF)
+}
+
 func (p *rpcProc) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	p.callMu.Lock()
 	defer p.callMu.Unlock()
@@ -1137,6 +1150,9 @@ func (p *rpcProc) call(ctx context.Context, method string, params any) (json.Raw
 
 	select {
 	case werr := <-writeErrCh:
+		if errors.Is(werr, syscall.EPIPE) {
+			return nil, p.hungUp(ctx, method)
+		}
 		if werr != nil {
 			return nil, fmt.Errorf("writing %s request: %w", method, werr)
 		}
@@ -1151,7 +1167,7 @@ func (p *rpcProc) call(ctx context.Context, method string, params any) (json.Raw
 		return nil, ctx.Err()
 	case msg, ok := <-p.stdoutCh:
 		if !ok {
-			return nil, fmt.Errorf("reading %s response: %w", method, io.EOF)
+			return nil, p.hungUp(ctx, method)
 		}
 		if msg.err != nil {
 			return nil, fmt.Errorf("reading %s response: %w", method, msg.err)
