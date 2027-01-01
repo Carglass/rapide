@@ -26,3 +26,7 @@ Enforce rules at the strongest layer possible, from bottom to top:
 4. **Prose** — add a line here only when no check above can catch it, and delete the line once one can.
 
 Run `make verify` (`make fix` for autofixes). Fix causes, never suppress checks.
+
+## Merging
+
+CI (`verify`) is required on `main` and cannot be bypassed. The 1-review ruleset is for external contributors; agents acting with maintainer/admin permissions on `Carglass/rapide` may squash-merge PRs directly once `verify` passes (using `--admin` to bypass `REVIEW_REQUIRED` without asking).
