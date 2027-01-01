@@ -3,8 +3,12 @@ package capability
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDecodeInvokeResultHardLine(t *testing.T) {
@@ -71,5 +75,24 @@ func TestDecodeInvokeResultFullEnvelope(t *testing.T) {
 	}
 	if len(res.Coverage) != 1 || res.Coverage[0].ID != "lint" {
 		t.Errorf("unexpected coverage: %+v", res.Coverage)
+	}
+}
+
+// A capability may exit before or after its request is written; either way the
+// error is the same and its stderr is there to explain it.
+func TestCallToExitedProcessKeepsStderr(t *testing.T) {
+	t.Parallel()
+	p, err := startRPC([]string{"sh", "-c", "echo 'missing package' >&2; exit 1"}, t.TempDir(), os.Environ(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close(time.Second)
+	<-p.done
+	_, err = p.call(t.Context(), "manifest", map[string]any{})
+	if !errors.Is(err, io.EOF) {
+		t.Errorf("error %v, want EOF", err)
+	}
+	if got := p.stderrSummary(); got != "missing package" {
+		t.Errorf("stderr %q, want the reason the process gave", got)
 	}
 }

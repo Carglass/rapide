@@ -86,6 +86,8 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
   Every ` + "`Then`" + ` step and every scenario must evaluate at least one expectation (vacuity fails).
 - **Clay vs. Stone:** ` + "`.rapide/`" + ` (scenarios, steps, participants, stdio capabilities) is clay; the Go kernel is stone.
   Capabilities return observations, NEVER pass/fail verdicts.
+- **A good setup:** the behaviours that matter to the project are covered by scenarios,
+  and ` + "`rapide prove`" + ` shows that each check can fail.
 
 ## Quick start for coding agents (verifying a change)
   rapide status                                           # instant overview: services, proxies, caps, scenarios, live session
@@ -112,6 +114,9 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
   .rapide/out/session.json   active live session metadata (gitignored automatically)
 
 ## rapide.yaml top-level keys (version: 0)
+  A live session keeps the config it started with: after editing .rapide/, run ` + "`rapide up --replace`" + `
+  (` + "`rapide restart`" + ` restarts processes but does not reload the config).
+
   version: 0
 
   # Optional: long-lived processes supervised by rapide (zero participants is valid for CLI/build suites).
@@ -159,7 +164,11 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
 
   vars: { ... }                       # accessible in CEL as vars.* (supports {{ project.root }} / {{ env.* }} templates)
   types: { role: "nurse|physician" }  # Cucumber Expressions custom parameter types
-  steps:
+  steps:                              # each step is one of given: / when: / then:
+    - given: 'I am signed in as {word}'
+      params: [user]
+      do:
+        - set: { token: "{{ vars.tokens[user] }}" }
     - when: 'I run {word}'
       params: [task]
       do:
@@ -169,6 +178,10 @@ const schemaMarkdown = `# rapide schema — malleable black-box verifier
             within: 5s                # optional retry-until-match deadline
             for: 500ms                # optional quiet window (must stay matching)
             save: { "last_run": "{{ observation }}" }
+    - then: 'it printed {string}'     # a then: step must evaluate at least one expectation
+      params: [text]
+      do:
+        - expect.value: { value: "{{ last_run.stdout }}", matches: "{{ text }}" }
 
 ## Universal modifiers (every observing action & capability action)
   expect: <value/subset/matcher>  kernel evaluates match.Match("$", expected, observation)

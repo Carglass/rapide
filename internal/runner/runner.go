@@ -162,31 +162,17 @@ func runWithReport(ctx context.Context, o Options) (int, *report.Report) {
 		return configError(out, rep, problems, ""), rep
 	}
 
-	selectors := make([]feature.Selector, 0, len(o.Paths))
-	for _, p := range o.Paths {
-		selectors = append(selectors, feature.ParseSelector(p))
-	}
-	if len(selectors) == 0 {
-		selectors = []feature.Selector{{Path: filepath.Join(cfg.Dir, "features")}}
-	}
-	scenarios, err := feature.Load(selectors, cfg.ProjectRoot)
+	scenarios, err := selectScenarios(o, cfg)
 	if err != nil {
 		return configError(out, rep, err, ""), rep
 	}
-	if o.Tags != "" {
-		tags, err := tagexpressions.Parse(o.Tags)
-		if err != nil {
-			return configError(out, rep, fmt.Errorf("--tags %q: %w", o.Tags, err), ""), rep
-		}
-		var kept []*feature.Scenario
-		for _, s := range scenarios {
-			if tags.Evaluate(s.Tags) {
-				kept = append(kept, s)
-			}
-		}
-		scenarios = kept
-	}
 	if len(scenarios) == 0 {
+		// Only a bare check may pass: a filter that selects nothing is a mistake,
+		// and a run without scenarios would be a silent green.
+		if o.Check && len(o.Paths) == 0 && o.Tags == "" {
+			fmt.Fprintf(o.Stdout, "OK  config is valid, no scenarios yet (`rapide run` needs at least one)\n")
+			return ExitPassed, rep
+		}
 		return configError(out, rep, errors.New("no scenarios to run: check the paths and --tags"), ""), rep
 	}
 
@@ -265,6 +251,38 @@ func runWithReport(ctx context.Context, o Options) (int, *report.Report) {
 		code = ExitFailed
 	}
 	return code, rep
+}
+
+// selectScenarios loads the scenarios named by the paths and tags of o, or every
+// scenario in the features folder.
+func selectScenarios(o Options, cfg *config.Config) ([]*feature.Scenario, error) {
+	selectors := make([]feature.Selector, 0, len(o.Paths))
+	for _, p := range o.Paths {
+		selectors = append(selectors, feature.ParseSelector(p))
+	}
+	if len(selectors) == 0 {
+		// A project being set up may have no features folder yet.
+		dir := filepath.Join(cfg.Dir, "features")
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		selectors = []feature.Selector{{Path: dir}}
+	}
+	scenarios, err := feature.Load(selectors, cfg.ProjectRoot)
+	if err != nil || o.Tags == "" {
+		return scenarios, err
+	}
+	tags, err := tagexpressions.Parse(o.Tags)
+	if err != nil {
+		return nil, fmt.Errorf("--tags %q: %w", o.Tags, err)
+	}
+	var kept []*feature.Scenario
+	for _, s := range scenarios {
+		if tags.Evaluate(s.Tags) {
+			kept = append(kept, s)
+		}
+	}
+	return kept, nil
 }
 
 // PreviewBaseScope constructs the base CEL scope available before runtime

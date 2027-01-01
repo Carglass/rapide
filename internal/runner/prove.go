@@ -122,7 +122,7 @@ func Prove(ctx context.Context, o ProveOptions) int {
 	}
 
 	// 2. Declared fault sensitivity proof.
-	escapedFaults := 0
+	unprovenFaults := 0
 	if !o.NoFaults && rep != nil && rep.Config != "" {
 		cfg, err := config.Load(rep.Config)
 		if err == nil && cfg != nil && len(cfg.Faults) > 0 {
@@ -156,40 +156,16 @@ func Prove(ctx context.Context, o ProveOptions) int {
 					fmt.Fprintf(o.Stdout, "SKIP   fault %s (expect_fail scenarios not in selection)\n", f.Name)
 					continue
 				}
-				tmpOut, err := os.MkdirTemp("", "rapide-prove-*")
-				if err != nil {
-					fmt.Fprintf(o.Stdout, "PROVE  fault %s: could not create temp dir: %v\n", f.Name, err)
-					return ExitFailed
-				}
-				var faultBuf bytes.Buffer
-				fCode, fRep := runWithReport(ctx, Options{
-					ConfigPath: rep.Config,
-					Paths:      o.Paths,
-					Tags:       o.Tags,
-					OutDir:     tmpOut,
-					Seed:       seed,
-					Version:    o.Version,
-					Stdout:     &faultBuf,
-					FaultEnv:   f.Env,
-				})
-				_ = os.RemoveAll(tmpOut)
-
-				if fCode == ExitInterrupted {
-					return ExitInterrupted
-				}
 				wantFail := f.ExpectFail
 				if filtered && len(expectedInSelection) > 0 {
 					wantFail = expectedInSelection
 				}
-				if reason := checkFaultCaught(wantFail, fCode, fRep); reason != "" {
-					escapedFaults++
-					fmt.Fprintf(o.Stdout, "ESCAPED  fault %s (%s): %s\n", f.Name, f.Source, reason)
-				} else {
-					detail := fmt.Sprintf("exit %d", fCode)
-					if fRep != nil && fRep.Summary.Failed > 0 {
-						detail = fmt.Sprintf("%d scenario%s failed", fRep.Summary.Failed, plural(fRep.Summary.Failed))
-					}
-					fmt.Fprintf(o.Stdout, "PROVE  fault %s: CAUGHT (%s)\n", f.Name, detail)
+				switch proveFault(ctx, o, rep.Config, seed, f, wantFail) {
+				case ExitPassed:
+				case ExitInterrupted:
+					return ExitInterrupted
+				default:
+					unprovenFaults++
 				}
 			}
 		} else if o.Fault != "" {
@@ -198,10 +174,60 @@ func Prove(ctx context.Context, o ProveOptions) int {
 		}
 	}
 
-	if escapedAssertions > 0 || escapedFaults > 0 {
+	if escapedAssertions > 0 || unprovenFaults > 0 {
 		return ExitFailed
 	}
 	return ExitPassed
+}
+
+// proveFault runs the suite with one fault injected and prints the outcome. It
+// returns ExitPassed only when the scenarios in wantFail caught the fault.
+func proveFault(ctx context.Context, o ProveOptions, cfgPath string, seed int64, f *config.Fault, wantFail []string) int {
+	tmpOut, err := os.MkdirTemp("", "rapide-prove-*")
+	if err != nil {
+		fmt.Fprintf(o.Stdout, "PROVE  fault %s: could not create temp dir: %v\n", f.Name, err)
+		return ExitFailed
+	}
+	defer func() { _ = os.RemoveAll(tmpOut) }()
+	code, rep := runWithReport(ctx, Options{
+		ConfigPath: cfgPath,
+		Paths:      o.Paths,
+		Tags:       o.Tags,
+		OutDir:     tmpOut,
+		Seed:       seed,
+		Version:    o.Version,
+		Stdout:     io.Discard,
+		FaultEnv:   f.Env,
+	})
+	switch code {
+	case ExitInterrupted:
+		return ExitInterrupted
+	case ExitConfig, ExitSUT:
+		// Nothing escaped: the run broke before the checks could judge the fault.
+		fmt.Fprintf(o.Stdout, "INVALID  fault %s (%s): the run broke with this fault injected, so it does not show whether the checks catch it\n", f.Name, f.Source)
+		printRunError(o.Stdout, rep.Error)
+		return ExitFailed
+	}
+	if reason := checkFaultCaught(wantFail, code, rep); reason != "" {
+		fmt.Fprintf(o.Stdout, "ESCAPED  fault %s (%s): %s\n", f.Name, f.Source, reason)
+		return ExitFailed
+	}
+	fmt.Fprintf(o.Stdout, "PROVE  fault %s: CAUGHT (%d scenario%s failed)\n", f.Name, rep.Summary.Failed, plural(rep.Summary.Failed))
+	return ExitPassed
+}
+
+// printRunError prints what broke a run, indented under the line above it. It
+// names no run folder because fault runs do not keep theirs.
+func printRunError(w io.Writer, e *report.RunError) {
+	if e == nil {
+		return
+	}
+	cwd, _ := os.Getwd()
+	var buf bytes.Buffer
+	(&report.Printer{W: &buf, Cwd: cwd, ProjectRoot: cwd}).RunError(e, "")
+	for line := range strings.Lines(buf.String()) {
+		fmt.Fprintf(w, "         %s", line)
+	}
 }
 
 func intersectSelected(names []string, selected map[string]bool) []string {
@@ -217,12 +243,6 @@ func intersectSelected(names []string, selected map[string]bool) []string {
 func checkFaultCaught(wantFail []string, code int, rep *report.Report) string {
 	if code == ExitPassed {
 		return "all scenarios still passed with fault injected"
-	}
-	if code == ExitConfig {
-		return "configuration error while injecting fault"
-	}
-	if code == ExitSUT {
-		return "run aborted during participant/capability startup instead of failing assertions"
 	}
 	// Require actual assertion failures (not infrastructure/protocol errors).
 	assertFailed := map[string]bool{}

@@ -359,6 +359,41 @@ func TestCheckResolvesEveryStep(t *testing.T) {
 	}
 }
 
+func TestConfigWithoutScenarios(t *testing.T) {
+	t.Parallel()
+	const valid = "version: 0\nsteps:\n  - then: it holds\n    do:\n      - expect.value: { value: 1, matches: 1 }\n"
+	tests := []struct {
+		name           string
+		config         string
+		featuresFolder bool
+		args           []string
+		code           int
+		want           string
+	}{
+		{"check without a features folder", valid, false, []string{"check"}, 0, "OK  config is valid, no scenarios yet"},
+		{"check with an empty features folder", valid, true, []string{"check"}, 0, "OK  config is valid, no scenarios yet"},
+		{"check still reports a broken config", "version: 0\nstepz: []\n", false, []string{"check"}, 2, "CONFIG ERROR"},
+		{"check with a filter that selects nothing", valid, true, []string{"check", "--tags", "@typo"}, 2, "no scenarios to run"},
+		{"check with a path that holds nothing", valid, true, []string{"check", ".rapide/features"}, 2, "no scenarios to run"},
+		{"run never passes without scenarios", valid, false, []string{"run"}, 2, "no scenarios to run"},
+		{"prove never passes without scenarios", valid, false, []string{"prove"}, 2, "no scenarios to run"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			mustWrite(t, filepath.Join(dir, ".rapide", "rapide.yaml"), tt.config)
+			if tt.featuresFolder {
+				mustWrite(t, filepath.Join(dir, ".rapide", "features", ".gitkeep"), "")
+			}
+			r := rapideIn(t, dir, nil, tt.args[0], tt.args[1:]...)
+			if r.code != tt.code || !strings.Contains(r.stdout, tt.want) {
+				t.Errorf("exit code %d, want %d with %q:\n%s", r.code, tt.code, tt.want, r.stdout)
+			}
+		})
+	}
+}
+
 func TestLineSelectsOneScenario(t *testing.T) {
 	t.Parallel()
 	r := rapide(t, nil, "run", ".rapide/features/orders.feature:33")
@@ -387,6 +422,30 @@ func TestProveVerifiesSensitivityAndFaults(t *testing.T) {
 			t.Errorf("expected %q in prove output:\n%s", want, r.stdout)
 		}
 	}
+}
+
+// A fault that stops the SUT says nothing about the checks, so prove must not
+// pass it, nor claim that the checks missed it, and must show what broke.
+func TestProveExplainsFaultThatBreaksTheRun(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(repoRoot, "e2e", "testdata", "invalid-fault")
+	r := rapideIn(t, dir, nil, "prove")
+	if r.code != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", r.code, r.stdout)
+	}
+	golden(t, "invalid-fault", r)
+}
+
+// One broken capability is one problem, however many steps use it. Problems
+// that are not its fault are still listed.
+func TestBrokenCapabilityIsReportedOnce(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(repoRoot, "e2e", "testdata", "broken-capability")
+	r := rapideIn(t, dir, nil, "check")
+	if r.code != 2 {
+		t.Fatalf("exit code %d, want 2:\n%s", r.code, r.stdout)
+	}
+	golden(t, "broken-capability", r)
 }
 
 func TestProveCatchesTautologicalExpectation(t *testing.T) {

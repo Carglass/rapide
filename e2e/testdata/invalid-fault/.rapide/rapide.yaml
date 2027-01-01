@@ -1,0 +1,10 @@
+# One fault the checks catch, and one that stops the SUT before they can run.
+version: 0
+sut:
+  command: [go, run, ../../../fakesut]
+  inherit_env: [PATH, HOME, TMPDIR, "GO*"]
+  env: { PORT: "{{ sut.port }}", FAKESUT_TOKEN: secret }
+  ready: { path: /health, timeout: 120s }
+faults:
+  - { name: skip-auth, env: { FAKESUT_BUGS: skip-auth } }
+  - { name: crash, env: { FAKESUT_BUGS: crash } }

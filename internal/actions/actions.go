@@ -206,7 +206,8 @@ func IsUniversalModifier(name string) bool {
 
 // Registry holds all actions available for a run (core, bundled, and project capabilities).
 type Registry struct {
-	specs map[string]*Spec
+	specs       map[string]*Spec
+	unavailable map[string]bool // capabilities that failed to load
 }
 
 // NewRegistry returns a Registry pre-populated with core and bundled actions.
@@ -253,11 +254,25 @@ func (r *Registry) Specs() []*Spec {
 	return out
 }
 
+// MarkUnavailable records that a capability failed to load, so its actions are
+// unknowable rather than unknown.
+func (r *Registry) MarkUnavailable(capability string) {
+	if r.unavailable == nil {
+		r.unavailable = map[string]bool{}
+	}
+	r.unavailable[capability] = true
+}
+
 // Validate checks every action of every step definition before anything runs.
+// It skips the actions of capabilities that failed to load: that failure is
+// already reported once, and repeating it per use would bury it.
 func (r *Registry) Validate(cfg *config.Config) config.Errors {
 	var errs config.Errors
 	for _, def := range cfg.Steps {
 		for _, a := range def.Actions {
+			if owner, _, ok := strings.Cut(a.Name, "."); ok && r.unavailable[owner] {
+				continue
+			}
 			if err := r.ValidateAction(a); err != nil {
 				errs = append(errs, &config.Error{Source: a.Source, Msg: err.Error()})
 			}

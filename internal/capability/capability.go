@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Carglass/rapide/internal/actions"
@@ -123,6 +124,7 @@ func Load(ctx context.Context, cfg *config.Config, reg *actions.Registry, engine
 	for _, cc := range cfg.Capabilities {
 		if len(cc.Command) == 0 {
 			// Already reported as a config error during Load.
+			reg.MarkUnavailable(cc.Name)
 			continue
 		}
 		if ctx.Err() != nil {
@@ -132,6 +134,7 @@ func Load(ctx context.Context, cfg *config.Config, reg *actions.Registry, engine
 		loaded, err := loadOne(ctx, cfg, cc, engine, baseScope)
 		if err != nil {
 			errs = append(errs, &config.Error{Source: cc.Source, Msg: fmt.Sprintf("capability %q: %v", cc.Name, err)})
+			reg.MarkUnavailable(cc.Name)
 			continue
 		}
 		for _, decl := range loaded.Manifest.Actions {
@@ -1114,6 +1117,18 @@ func (p *rpcProc) stderrSummary() string {
 	return strings.Join(lines, "\n")
 }
 
+// hungUp returns the error for a capability that closed its pipes instead of
+// answering. It is the same whether that happened before or after the request
+// was written, and it first lets stderr, which usually says why, arrive.
+func (p *rpcProc) hungUp(ctx context.Context, method string) error {
+	select {
+	case <-p.stderrDone:
+	case <-ctx.Done():
+	case <-time.After(500 * time.Millisecond): // a child process may hold stderr open
+	}
+	return fmt.Errorf("reading %s response: %w", method, io.EOF)
+}
+
 func (p *rpcProc) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	p.callMu.Lock()
 	defer p.callMu.Unlock()
@@ -1135,6 +1150,9 @@ func (p *rpcProc) call(ctx context.Context, method string, params any) (json.Raw
 
 	select {
 	case werr := <-writeErrCh:
+		if errors.Is(werr, syscall.EPIPE) {
+			return nil, p.hungUp(ctx, method)
+		}
 		if werr != nil {
 			return nil, fmt.Errorf("writing %s request: %w", method, werr)
 		}
@@ -1149,7 +1167,7 @@ func (p *rpcProc) call(ctx context.Context, method string, params any) (json.Raw
 		return nil, ctx.Err()
 	case msg, ok := <-p.stdoutCh:
 		if !ok {
-			return nil, fmt.Errorf("reading %s response: %w", method, io.EOF)
+			return nil, p.hungUp(ctx, method)
 		}
 		if msg.err != nil {
 			return nil, fmt.Errorf("reading %s response: %w", method, msg.err)

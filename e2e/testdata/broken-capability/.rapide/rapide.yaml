@@ -1,0 +1,13 @@
+# The wallet capability cannot start; only http.get is a mistake of its own.
+version: 0
+capabilities:
+  wallet:
+    command: [sh, -c, "echo 'Cannot find package wallet-sdk' >&2; exit 1"]
+steps:
+  - when: I link the wallet
+    do:
+      - wallet.link: {}
+  - when: I sync the wallet
+    do:
+      - wallet.sync: {}
+      - http.get: { path: / }
